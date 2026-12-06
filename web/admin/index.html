@@ -48,6 +48,16 @@ table{width:100%;border-collapse:collapse}td,th{padding:4px 6px;text-align:left;
     <div class="wrap"><table><thead><tr><th>Emp ID</th><th>Name</th><th>Ticket</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
   </div>
 
+  <div class="card">
+    <h2>Access</h2>
+    <div class="hint"><b>Viewer</b>: dashboard only. <b>Manager</b>: dashboard + this page. Addresses must be company accounts (<code>@vvdntech.com</code> / <code>@vvdntech.in</code>); they sign in with Google. Changes apply immediately.</div>
+    <div class="row"><input id="uemail" type="email" placeholder="name@vvdntech.com" class="grow">
+      <select id="urole" style="font:inherit;background:#0f1115;color:var(--fg);border:1px solid #2a2f3a;border-radius:6px;padding:8px"><option value="viewer">Viewer</option><option value="manager">Manager</option></select>
+      <button id="uadd">Add / update</button></div>
+    <div id="umsg"></div>
+    <div class="wrap"><table><thead><tr><th>Email</th><th>Role</th><th></th></tr></thead><tbody id="users"></tbody></table></div>
+  </div>
+
   <div class="card danger-zone">
     <h2>Trials &amp; cleanup</h2>
     <div class="hint">Run a trial: upload a few tickets, scan them, then clear. Phones keep their own roster copy: use <b>Sync roster</b> on each scanner again after loading real data or clearing everything.</div>

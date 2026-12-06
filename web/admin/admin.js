@@ -16,12 +16,12 @@ $('signin').onclick = async () => {
   const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname, queryParams } });
   if (error) $('msg').textContent = error.message;
 };
-let started = false;
+let started = false, me = '';
 async function enter(session) {
   if (!session || started) return;
-  const { data, error } = await sb.rpc('is_admin');
-  if (error || !data) { $('msg').textContent = `${session.user.email} is not an admin. Ask for: npm run set-admin ${session.user.email}`; return; }
-  started = true; $('gate').style.display = 'none'; $('main').style.display = 'block';
+  const { data, error } = await sb.rpc('is_manager');
+  if (error || !data) { $('msg').textContent = `${session.user.email} does not have access to this page. Ask for: npm run set-admin -- ${session.user.email} --role manager`; return; }
+  started = true; me = session.user.email.toLowerCase(); $('gate').style.display = 'none'; $('main').style.display = 'block'; loadUsers();
 }
 sb.auth.onAuthStateChange((_ev, session) => { setTimeout(() => enter(session), 0); });
 sb.auth.getSession().then(({ data }) => enter(data.session));
@@ -116,3 +116,31 @@ async function clear(scope, word, what) {
 }
 $('clrscans').onclick = () => clear('scans', 'RESET', 'Reset all entries? Every ticket becomes unused again and the scan log is emptied.');
 $('clrall').onclick = () => clear('all', 'DELETE', 'Delete ALL tickets, scan log and devices?');
+
+// ---- access management ----
+const ERR = { cannot_change_self: 'You cannot change or remove your own access (so you can never lock yourself out).', bad_email: 'Use a company address (@vvdntech.com or @vvdntech.in).', not_allowed: 'Managers only.' };
+async function loadUsers() {
+  const { data, error } = await sb.rpc('admin_list_users');
+  if (error) return say('umsg', 'err', ERR[error.message] || error.message);
+  $('users').innerHTML = data.map((u) => {
+    const you = u.email.toLowerCase() === me;
+    return `<tr><td>${esc(u.email)}${you ? ' <span class="hint">(you)</span>' : ''}</td><td>${u.role}</td><td>` + (you ? '' :
+      `<button class="sec" data-e="${esc(u.email)}" data-r="${u.role === 'manager' ? 'viewer' : 'manager'}">Make ${u.role === 'manager' ? 'viewer' : 'manager'}</button> <button class="danger" data-e="${esc(u.email)}" data-rm="1">Remove</button>`) + '</td></tr>';
+  }).join('');
+}
+async function setUser(email, role) {
+  say('umsg', '', '');
+  const { error } = await sb.rpc('admin_set_user', { p_email: email, p_role: role });
+  if (error) return say('umsg', 'err', ERR[error.message] || error.message);
+  say('umsg', 'ok', `${email.toLowerCase()} is now a ${role}.`); loadUsers();
+}
+$('uadd').onclick = () => { const e = $('uemail').value.trim(); if (e) setUser(e, $('urole').value).then(() => { $('uemail').value = ''; }); };
+$('users').onclick = async (ev) => {
+  const b = ev.target.closest('button'); if (!b) return;
+  if (b.dataset.rm) {
+    if (!confirm(`Remove access for ${b.dataset.e}?`)) return;
+    const { error } = await sb.rpc('admin_remove_user', { p_email: b.dataset.e });
+    if (error) return say('umsg', 'err', ERR[error.message] || error.message);
+    say('umsg', 'ok', `${b.dataset.e} removed.`); loadUsers();
+  } else setUser(b.dataset.e, b.dataset.r);
+};

@@ -25,7 +25,7 @@ legacy-firebase/  the old Firestore rules/config, kept for reference only
   Offline scans then show name, Emp ID, dept and location like online ones. The login screen and the scan bar show `#abc123`, a short checksum:
   every phone should show the same value. **Wipe** removes it after the event; signing out does not.
 - Access: the browser only holds the public anon key. Every function requires a Google sign-in whose address ends in `vvdntech.com` or
-  `vvdntech.in` (edit `is_operator()` in `supabase/schema.sql`); the dashboard function also requires a row in `admins`.
+  `vvdntech.in` (edit `is_operator()` in `supabase/schema.sql`); the dashboard also requires a row in `admins` (role `viewer`: dashboard only; `manager`: also the admin page).
   Tables themselves have no policies, so the anon key alone can read or write nothing.
 
 ## Setup
@@ -40,7 +40,7 @@ legacy-firebase/  the old Firestore rules/config, kept for reference only
    Scanner: `/scanner/`, dashboard: `/dashboard/`. HTTPS is required for the camera.
 5. **T-1 day, in the office:** every desk phone and spare: open `/scanner/`, sign in, tap **Sync roster**, confirm the count and `#checksum`
    match across phones, then add the page to the home screen (helps Chrome keep the data). Re-sync on the event morning if tickets were added.
-6. Dashboard admins: `npm run set-admin -- ops@yourcompany.com` (effective immediately).
+6. Access: `npm run set-admin -- ops@yourcompany.com --role viewer` (dashboard only) or `--role manager` (default; also the admin page: upload tickets, clear data). Re-run to change a role, add `--remove` to revoke. Effective immediately.
 7. **Free plan pauses a project after about a week of inactivity.** Open the project (or upgrade for the event month) before the load test
    and again the day before the event. In **Authentication > Sessions** consider a longer JWT expiry so phones that are offline for a while keep working.
 

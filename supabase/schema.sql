@@ -51,6 +51,8 @@ create table if not exists public.devices (
 );
 
 create table if not exists public.admins (email text primary key);
+-- viewer: dashboard only. manager: dashboard + admin page (upload tickets, clear data). Existing rows become managers.
+alter table public.admins add column if not exists role text not null default 'manager' check (role in ('viewer', 'manager'));
 
 alter table public.tickets  enable row level security;
 alter table public.scan_log enable row level security;
@@ -73,6 +75,12 @@ create or replace function public.is_admin() returns boolean
 language sql stable security definer set search_path = public as $$
   select public.is_operator()
      and exists (select 1 from public.admins a where lower(a.email) = lower(auth.jwt() ->> 'email'))
+$$;
+
+create or replace function public.is_manager() returns boolean
+language sql stable security definer set search_path = public as $$
+  select public.is_operator()
+     and exists (select 1 from public.admins a where lower(a.email) = lower(auth.jwt() ->> 'email') and a.role = 'manager')
 $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -193,12 +201,12 @@ begin
 end $$;
 
 -- Lock function execution down to signed-in users (the functions check the domain themselves).
-revoke all on function public.is_operator(), public.is_admin(),
+revoke all on function public.is_operator(), public.is_admin(), public.is_manager(),
   public.checkin(text, text, text, text, text, timestamptz),
   public.log_event(text, text, text, text, text),
   public.heartbeat(text, text, integer, text, integer, integer, timestamptz),
   public.dashboard_snapshot(integer) from public, anon;
-grant execute on function public.is_operator(), public.is_admin(),
+grant execute on function public.is_operator(), public.is_admin(), public.is_manager(),
   public.checkin(text, text, text, text, text, timestamptz),
   public.log_event(text, text, text, text, text),
   public.heartbeat(text, text, integer, text, integer, integer, timestamptz),
@@ -232,7 +240,7 @@ create or replace function public.admin_issue_tickets(p_rows jsonb) returns json
 language plpgsql security definer set search_path = public as $$
 declare r jsonb; live public.tickets; out jsonb := '[]'::jsonb;
 begin
-  if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
   if jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) > 1000 then raise exception 'bad_request'; end if;
   for r in select * from jsonb_array_elements(p_rows) loop
     select * into live from public.tickets
@@ -256,7 +264,7 @@ create or replace function public.admin_clear(p_scope text) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare n_t integer := 0;
 begin
-  if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
   if p_scope = 'scans' then
     update public.tickets set status = 'ISSUED', used_at = null, gate_id = null, device_id = null, operator = null, scan_id = null
      where status = 'USED';
@@ -273,6 +281,39 @@ begin
 end $$;
 revoke all on function public.admin_issue_tickets(jsonb), public.admin_clear(text) from public, anon;
 grant execute on function public.admin_issue_tickets(jsonb), public.admin_clear(text) to authenticated;
+
+-- Access management from the admin page (managers only). The caller cannot remove or demote themselves, so the
+-- last manager can never be locked out. Addresses must be on an operator domain (same list as is_operator()).
+create or replace function public.admin_list_users() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  return coalesce((select jsonb_agg(jsonb_build_object('email', email, 'role', role) order by email) from public.admins), '[]'::jsonb);
+end $$;
+
+create or replace function public.admin_set_user(p_email text, p_role text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare e text := lower(trim(p_email));
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if p_role not in ('viewer', 'manager') then raise exception 'bad_role'; end if;
+  if e !~* '^[^@\s]+@(vvdntech\.com|vvdntech\.in)$' then raise exception 'bad_email'; end if;
+  if e = lower(auth.jwt() ->> 'email') then raise exception 'cannot_change_self'; end if;
+  insert into public.admins (email, role) values (e, p_role) on conflict (email) do update set role = excluded.role;
+  return jsonb_build_object('email', e, 'role', p_role);
+end $$;
+
+create or replace function public.admin_remove_user(p_email text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare e text := lower(trim(p_email));
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if e = lower(auth.jwt() ->> 'email') then raise exception 'cannot_change_self'; end if;
+  delete from public.admins where lower(email) = e;
+  return jsonb_build_object('email', e);
+end $$;
+revoke all on function public.admin_list_users(), public.admin_set_user(text, text), public.admin_remove_user(text) from public, anon;
+grant execute on function public.admin_list_users(), public.admin_set_user(text, text), public.admin_remove_user(text) to authenticated;
 
 -- Participant list for the dashboard: one row per employee with entry status (USED beats ISSUED beats REVOKED).
 create or replace function public.participants(p_after text default '', p_limit integer default 5000) returns jsonb
