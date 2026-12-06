@@ -2,7 +2,7 @@ import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js
 import { downloadRoster, loadRoster, saveRoster, wipeRoster, toMap } from './roster.js';
 import { SUPABASE_URL, SUPABASE_ANON_KEY, EVENT_CODE, PUBLIC_KEY, ALLOWED_DOMAIN, GATES } from '../config.js';
 
-const APP_VERSION = '3.0.0';
+const APP_VERSION = '3.1.0';
 const SERVER_TIMEOUT_MS = 3000;   // after this, fall back to offline acceptance
 const RESULT_MS = 1500;           // full-screen result duration
 const REPEAT_IGNORE_MS = 3000;    // ignore the same code re-read while it is still in front of the camera
@@ -250,7 +250,7 @@ async function heartbeat() {
 let mode = 'in';
 function setMode(m) {
   mode = m;
-  const b = $('mode'); b.textContent = m === 'in' ? 'ENTRY' : 'EXIT'; b.className = m === 'in' ? 'in' : 'out';
+  const b = $('mode'); b.textContent = m === 'in' ? 'ENTRY MODE · tap to switch to EXIT' : 'EXIT MODE · tap to switch to ENTRY'; b.className = m === 'in' ? 'in' : 'out';
 }
 $('mode').onclick = () => setMode(mode === 'in' ? 'out' : 'in');
 
