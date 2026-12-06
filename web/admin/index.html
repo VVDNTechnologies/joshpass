@@ -1,0 +1,60 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ticket Admin</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--fg:#e8eaed;--mut:#9aa0a6;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;padding:16px}
+main{max-width:980px;margin:0 auto}h1{margin:0 0 12px;font-size:18px}h2{margin:0 0 8px;font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.card{background:var(--card);border-radius:10px;padding:14px;margin-bottom:12px}
+label{display:block;margin:10px 0 4px;color:var(--mut)}input,textarea{width:100%;font:inherit;background:#0f1115;color:var(--fg);border:1px solid #2a2f3a;border-radius:6px;padding:8px}
+textarea{min-height:90px;font-family:ui-monospace,monospace;font-size:12px}input[type=checkbox]{width:auto}input[type=file]{padding:6px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}.row>*{flex:0 0 auto}.grow{flex:1 1 180px!important}
+button,.btn{font:inherit;padding:9px 16px;border-radius:8px;border:0;background:#2563eb;color:#fff;cursor:pointer;text-decoration:none}
+button.sec,.btn.sec{background:#2a2f3a}button.danger{background:#b91c1c}button:disabled{opacity:.4;cursor:default}
+.hint{color:var(--mut);font-size:12px}.msg{margin-top:10px;padding:8px 12px;border-radius:6px;white-space:pre-wrap}
+.msg.ok{background:#12301f;color:var(--ok)}.msg.err{background:#3b1d1d;color:#fca5a5}.msg.warn{background:#35290f;color:var(--warn)}
+table{width:100%;border-collapse:collapse}td,th{padding:4px 6px;text-align:left;border-bottom:1px solid #262b36}th{color:var(--mut);font-weight:500}
+.wrap{max-height:300px;overflow:auto;margin-top:10px}.danger-zone{border:1px solid #5b1f1f}
+#gate{margin:40px auto;max-width:360px;text-align:center}nav a{color:#60a5fa;margin-right:12px}
+</style></head><body>
+<div id="gate"><h1>Ticket Admin</h1><button id="signin">Sign in with Google</button><p id="msg"></p></div>
+<main id="main" style="display:none">
+  <h1>Ticket Admin</h1>
+  <nav style="margin-bottom:12px"><a href="../dashboard/">Dashboard</a><a href="../scanner/">Scanner</a></nav>
+
+  <div class="card">
+    <h2>1 · Event &amp; signing key</h2>
+    <div class="hint">Event code on the QR: <b id="ev"></b> (set in <code>config.js</code>; the scanners must use the same). Tickets are signed in this browser; the key is never sent anywhere or stored, and is forgotten when you close or reload the page.</div>
+    <div class="row"><div class="grow"><label for="evname">Event name (on cards)</label><input id="evname" value="Office Party 2026"></div>
+      <div class="grow"><label for="evdate">Date (on cards)</label><input id="evdate" value="10 Dec 2026"></div></div>
+    <label for="pk">Private key (contents of keys/private.pem)</label>
+    <textarea id="pk" spellcheck="false" autocomplete="off" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
+  </div>
+
+  <div class="card">
+    <h2>2 · Employees</h2>
+    <div class="hint">Columns: <code>emp_id,name,dept,location</code> (dept and location optional).</div>
+    <div class="row"><input type="file" id="file" accept=".csv,text/csv" class="grow"><button class="sec" id="sample">Insert sample</button></div>
+    <label for="csv">…or paste CSV</label>
+    <textarea id="csv" spellcheck="false" placeholder="emp_id,name,dept,location&#10;104500,Rohit Iyer,QA,BLR"></textarea>
+    <div class="row"><label style="margin:0"><input type="checkbox" id="dry"> Preview only: make QR codes but do <b>not</b> upload (these tickets will be rejected at the gate)</label></div>
+    <div class="row"><button id="gen">Generate QR &amp; upload</button><span class="hint" id="note"></span></div>
+    <div id="genmsg"></div>
+  </div>
+
+  <div class="card" id="results" hidden>
+    <h2>3 · Tickets</h2>
+    <div id="summary" class="hint"></div>
+    <div class="row"><button class="sec" id="print">Open printable cards</button><button class="sec" id="dl">Download CSV</button></div>
+    <div class="wrap"><table><thead><tr><th>Emp ID</th><th>Name</th><th>Ticket</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
+  </div>
+
+  <div class="card danger-zone">
+    <h2>Trials &amp; cleanup</h2>
+    <div class="hint">Run a trial: upload a few tickets, scan them, then clear. Phones keep their own roster copy: use <b>Sync roster</b> on each scanner again after loading real data or clearing everything.</div>
+    <div class="row"><button class="sec" id="clrscans">Reset entries (keep tickets)</button><button class="danger" id="clrall">Clear everything</button></div>
+    <div class="hint" style="margin-top:6px">Reset entries: every ticket goes back to unused; failed-scan log and device list are emptied. Clear everything: also deletes all tickets (QR codes already printed stop working). Admin accounts are kept.</div>
+    <div id="clrmsg"></div>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script type="module" src="admin.js"></script></body></html>

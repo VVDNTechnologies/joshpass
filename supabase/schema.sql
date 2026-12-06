@@ -223,6 +223,57 @@ begin
     ) r), '[]'::jsonb);
 end $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- Admin page (web/admin): register tickets in bulk and wipe data. Admin only. The private key never reaches the server:
+-- the browser generates the ticket ids, the server only stores them, and the browser signs the QR codes.
+-- Per employee: already USED -> skipped; already ISSUED -> the existing ticket_id is returned (nothing inserted);
+-- otherwise the new ticket is inserted. -> [{emp_id, ticket_id, status: 'created' | 'existing' | 'used'}]
+create or replace function public.admin_issue_tickets(p_rows jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare r jsonb; live public.tickets; out jsonb := '[]'::jsonb;
+begin
+  if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) > 1000 then raise exception 'bad_request'; end if;
+  for r in select * from jsonb_array_elements(p_rows) loop
+    select * into live from public.tickets
+     where emp_id = r ->> 'emp_id' and status in ('ISSUED', 'USED')
+     order by (status = 'USED') desc, issued_at desc limit 1;
+    if found then
+      out := out || jsonb_build_object('emp_id', r ->> 'emp_id', 'ticket_id', live.ticket_id,
+                                       'status', case when live.status = 'USED' then 'used' else 'existing' end);
+    else
+      insert into public.tickets (ticket_id, emp_id, name, dept, location)
+      values (r ->> 'ticket_id', r ->> 'emp_id', r ->> 'name', coalesce(r ->> 'dept', ''), coalesce(r ->> 'location', ''));
+      out := out || jsonb_build_object('emp_id', r ->> 'emp_id', 'ticket_id', r ->> 'ticket_id', 'status', 'created');
+    end if;
+  end loop;
+  return out;
+end $$;
+
+-- p_scope 'scans': forget all entries (tickets go back to ISSUED, scan log and device list emptied) - for trial runs.
+-- p_scope 'all'  : delete every ticket as well. Admin accounts are never touched.
+create or replace function public.admin_clear(p_scope text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare n_t integer := 0;
+begin
+  if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if p_scope = 'scans' then
+    update public.tickets set status = 'ISSUED', used_at = null, gate_id = null, device_id = null, operator = null, scan_id = null
+     where status = 'USED';
+    get diagnostics n_t = row_count;
+  elsif p_scope = 'all' then
+    delete from public.tickets where true;
+    get diagnostics n_t = row_count;
+  else
+    raise exception 'bad_scope';
+  end if;
+  delete from public.scan_log where true;
+  delete from public.devices where true;
+  return jsonb_build_object('scope', p_scope, 'tickets', n_t);
+end $$;
+revoke all on function public.admin_issue_tickets(jsonb), public.admin_clear(text) from public, anon;
+grant execute on function public.admin_issue_tickets(jsonb), public.admin_clear(text) to authenticated;
+
 -- Participant list for the dashboard: one row per employee with entry status (USED beats ISSUED beats REVOKED).
 create or replace function public.participants(p_after text default '', p_limit integer default 5000) returns jsonb
 language plpgsql stable security definer set search_path = public as $$

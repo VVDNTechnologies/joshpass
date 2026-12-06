@@ -1,0 +1,118 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm';
+import { SUPABASE_URL, SUPABASE_ANON_KEY, ALLOWED_DOMAIN, EVENT_CODE, PUBLIC_KEY } from '../config.js';
+import { importPrivateKey, keyMatchesPublic, encodeTicket, newTicketId, parseCsv } from './ticketcrypto.js';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const configured = !SUPABASE_URL.includes('YOUR-PROJECT-REF');
+const sb = createClient(configured ? SUPABASE_URL : 'https://invalid.supabase.co', SUPABASE_ANON_KEY);
+const say = (id, cls, text) => { $(id).innerHTML = text ? `<div class="msg ${cls}">${esc(text)}</div>` : ''; };
+
+$('ev').textContent = EVENT_CODE;
+$('signin').onclick = async () => {
+  if (!configured) return ($('msg').textContent = 'Set SUPABASE_URL and SUPABASE_ANON_KEY in web/config.js');
+  const queryParams = { prompt: 'select_account' };
+  if (ALLOWED_DOMAIN) queryParams.hd = ALLOWED_DOMAIN;
+  const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname, queryParams } });
+  if (error) $('msg').textContent = error.message;
+};
+let started = false;
+async function enter(session) {
+  if (!session || started) return;
+  const { data, error } = await sb.rpc('is_admin');
+  if (error || !data) { $('msg').textContent = `${session.user.email} is not an admin. Ask for: npm run set-admin ${session.user.email}`; return; }
+  started = true; $('gate').style.display = 'none'; $('main').style.display = 'block';
+}
+sb.auth.onAuthStateChange((_ev, session) => { setTimeout(() => enter(session), 0); });
+sb.auth.getSession().then(({ data }) => enter(data.session));
+
+// ---- CSV input ----
+$('file').onchange = async (e) => { const f = e.target.files[0]; if (f) $('csv').value = await f.text(); };
+$('sample').onclick = () => { $('csv').value = 'emp_id,name,dept,location\n900001,Test One,QA,BLR\n900002,Test Two,R&D,HYD\n900003,Test Three,HR,BLR\n'; };
+
+// ---- QR rendering (qrcode-generator, byte mode, level M; ~110 chars = version 7) ----
+function qrSvg(text) {
+  const q = window.qrcode(0, 'M'); q.addData(text, 'Byte'); q.make();
+  const n = q.getModuleCount(), m = 1; let d = '';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+    if (!q.isDark(r, c)) continue;
+    let e = c; while (e + 1 < n && q.isDark(r, e + 1)) e++;
+    d += `M${c + m} ${r + m}h${e - c + 1}v1h-${e - c + 1}z`; c = e;
+  }
+  const s = n + 2 * m;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${s} ${s}" shape-rendering="crispEdges"><rect width="${s}" height="${s}" fill="#fff"/><path d="${d}"/></svg>`;
+}
+
+let tickets = []; // [{emp_id,name,dept,location,ticket_id,qr,status}]
+const chunk = (a, n) => Array.from({ length: Math.ceil(a.length / n) }, (_, i) => a.slice(i * n, i * n + n));
+
+$('gen').onclick = async () => {
+  say('genmsg', '', ''); $('results').hidden = true;
+  const { rows, errors } = parseCsv($('csv').value);
+  if (errors.length) return say('genmsg', 'err', errors.slice(0, 10).join('\n') + (errors.length > 10 ? `\n…and ${errors.length - 10} more` : ''));
+  if (!rows.length) return say('genmsg', 'err', 'No employees found in the CSV.');
+  $('gen').disabled = true;
+  try {
+    const key = await importPrivateKey($('pk').value);
+    if (!(await keyMatchesPublic(key, PUBLIC_KEY))) throw new Error('This private key does not match PUBLIC_KEY in config.js. Tickets made with it would be rejected by every scanner.');
+    const dry = $('dry').checked;
+    let out;
+    if (dry) out = rows.map((r) => ({ ...r, ticket_id: newTicketId(), status: 'preview' }));
+    else {
+      out = [];
+      const done = [];
+      for (const part of chunk(rows, 500)) {
+        $('note').textContent = `Uploading ${done.length + part.length} / ${rows.length}…`;
+        const { data, error } = await sb.rpc('admin_issue_tickets', { p_rows: part.map((r) => ({ ...r, ticket_id: newTicketId() })) });
+        if (error) throw new Error(`${error.message}${done.length ? `\n(${done.length} employees were already uploaded before this error: run again, they will be reused)` : ''}`);
+        const by = new Map(data.map((d) => [d.emp_id, d]));
+        for (const r of part) { const d = by.get(r.emp_id); done.push(r); if (d) out.push({ ...r, ticket_id: d.ticket_id, status: d.status }); }
+      }
+    }
+    // already-entered employees keep their ticket and are not reissued
+    const usable = out.filter((t) => t.status !== 'used');
+    for (const t of usable) t.qr = await encodeTicket(key, EVENT_CODE, t.ticket_id, t.emp_id);
+    tickets = usable;
+    const n = (s) => out.filter((t) => t.status === s).length;
+    const parts = dry ? [`${out.length} preview tickets (not uploaded)`] : [`${n('created')} created`, n('existing') && `${n('existing')} already had a ticket (same QR re-generated)`, n('used') && `${n('used')} already entered (skipped)`];
+    $('summary').textContent = parts.filter(Boolean).join(' · ');
+    $('rows').innerHTML = usable.slice(0, 200).map((t) => `<tr><td>${esc(t.emp_id)}</td><td>${esc(t.name)}</td><td>${t.ticket_id}</td><td>${t.status}</td></tr>`).join('') +
+      (usable.length > 200 ? `<tr><td colspan="4" class="hint">…${usable.length - 200} more (see the cards / CSV)</td></tr>` : '');
+    $('results').hidden = false;
+    say('genmsg', dry ? 'warn' : 'ok', dry ? 'Preview only: nothing was uploaded.' : `Uploaded. ${usable.length} QR codes ready: print the cards or download the CSV.`);
+    $('note').textContent = '';
+  } catch (e) { say('genmsg', 'err', e.message || String(e)); $('note').textContent = ''; }
+  $('gen').disabled = false;
+};
+
+$('print').onclick = () => {
+  if (!tickets.length) return;
+  const name = esc($('evname').value), date = esc($('evdate').value);
+  const cards = tickets.map((t) => `<div class="card"><div class="qr">${qrSvg(t.qr)}</div><div class="meta"><div class="ev">${name}</div><div class="nm">${esc(t.name)}</div>` +
+    `<div>Emp ID: <b>${esc(t.emp_id)}</b></div><div>${esc(t.dept)}${t.location ? ' · ' + esc(t.location) : ''}</div><div class="dt">${date}</div><div class="one">One entry · do not share</div></div></div>`).join('\n');
+  const html = `<!doctype html><meta charset="utf-8"><title>${name} tickets</title><style>
+@page{size:A4;margin:10mm}body{font:12px/1.4 system-ui,sans-serif;margin:0}.sheet{display:grid;grid-template-columns:1fr 1fr;gap:6mm}
+.card{display:flex;gap:4mm;align-items:center;border:1px dashed #888;padding:4mm;height:60mm;box-sizing:border-box;break-inside:avoid}
+.qr{width:40mm;height:40mm;flex:none}.qr svg{width:100%;height:100%}.ev{font-weight:700;font-size:13px}.nm{font-size:16px;font-weight:700;margin:2mm 0}.dt{margin-top:2mm}.one{margin-top:2mm;color:#666;font-size:10px}
+</style><div class="sheet">${cards}</div>`;
+  window.open(URL.createObjectURL(new Blob([html], { type: 'text/html' })), '_blank');
+};
+$('dl').onclick = () => {
+  const cell = (v) => /[",\n]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : v;
+  const csv = ['emp_id,name,dept,location,ticket_id,qr', ...tickets.map((t) => [t.emp_id, t.name, t.dept, t.location, t.ticket_id, t.qr].map(cell).join(','))].join('\n') + '\n';
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv' })), download: 'tickets.csv' });
+  a.click();
+};
+
+// ---- clear data ----
+async function clear(scope, word, what) {
+  say('clrmsg', '', '');
+  const typed = prompt(`${what}\n\nThis cannot be undone. Type ${word} to continue.`);
+  if (typed !== word) return;
+  const { data, error } = await sb.rpc('admin_clear', { p_scope: scope });
+  if (error) return say('clrmsg', 'err', error.message);
+  tickets = []; $('results').hidden = true;
+  say('clrmsg', 'ok', scope === 'all' ? `Everything cleared (${data.tickets} tickets deleted).` : `Entries reset (${data.tickets} tickets back to unused).`);
+}
+$('clrscans').onclick = () => clear('scans', 'RESET', 'Reset all entries? Every ticket becomes unused again and the scan log is emptied.');
+$('clrall').onclick = () => clear('all', 'DELETE', 'Delete ALL tickets, scan log and devices?');
