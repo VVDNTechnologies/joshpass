@@ -21,7 +21,7 @@ svg text{fill:var(--mut);font-size:10px}.legend span{margin-right:10px}
   <div class="tools" style="align-items:center"><label style="color:var(--mut)"><input type="checkbox" id="auto" checked> Auto-refresh</label><button id="refreshnow" style="padding:6px 12px;background:#2a2f3a">Refresh now</button></div>
   <div id="alerts"></div>
   <div class="grid">
-    <div class="card"><h2>Headcount</h2><div class="big"><span id="entered">0</span> / <span id="total">-</span></div><div id="pct"></div><div class="bar"><i id="barfill" style="width:0"></i></div></div>
+    <div class="card"><h2>Headcount</h2><div class="big"><span id="entered">0</span> / <span id="total">-</span></div><div id="pct"></div><div id="inside" class="hint" style="color:var(--mut);margin-top:4px"></div><div class="bar"><i id="barfill" style="width:0"></i></div></div>
     <div class="card"><h2>Response time (p95, last 50 scans per phone)</h2><table id="lat"></table></div>
     <div class="card" style="grid-column:1/-1"><h2>Gate throughput (scans per 5 min)</h2><div id="chart"></div><div class="legend" id="legend"></div></div>
     <div class="card"><h2>Failed scans</h2><table id="fails"></table></div>
@@ -29,7 +29,7 @@ svg text{fill:var(--mut);font-size:10px}.legend span{margin-right:10px}
     <div class="card"><h2>Offline duplicates</h2><table id="offdup"></table></div>
     <div class="card" style="grid-column:1/-1;max-height:none"><h2>Participants <small id="pcount"></small></h2>
       <div class="tools"><input id="psearch" type="search" placeholder="Search name, emp ID, dept, location, gate">
-        <select id="pstatus"><option value="">All</option><option value="entered">Entered</option><option value="pending">Not entered</option><option value="revoked">Revoked</option></select>
+        <select id="pstatus"><option value="">All</option><option value="entered">Entered (ever)</option><option value="inside">Inside now</option><option value="out">Temporarily out</option><option value="pending">Not entered</option><option value="revoked">Revoked</option></select>
         <select id="pdept"><option value="">All departments</option></select></div>
       <table id="plist"></table>
       <div class="pager"><button id="pprev">Prev</button><span id="ppage"></span><button id="pnext">Next</button></div></div>

@@ -161,10 +161,10 @@ async function loadGuests() {
       if (data.length < 5000) break;
       after = data[data.length - 1][0];
     }
-    G.rows = rows.map(([emp_id, name, dept, location, st]) => ({ emp_id, name, dept, location, status: st === 'USED' ? 'Entered' : st === 'REVOKED' ? 'Revoked' : 'Not entered' }));
+    G.rows = rows.map(([emp_id, name, dept, location, st, , , outside]) => ({ emp_id, name, dept, location, status: st === 'USED' ? (outside ? 'Out' : 'Inside') : st === 'REVOKED' ? 'Revoked' : 'Not entered' }));
     const { data: info } = await sb.rpc('roster_info');
-    const entered = G.rows.filter((r) => r.status === 'Entered').length;
-    $('gsum').textContent = `${G.rows.length} guests · ${entered} entered · roster checksum #${info ? info.hash.slice(0, 6) : '?'} (phones must show the same; if not, tap Sync roster on the scanner) · synced ${new Date().toLocaleTimeString()}`;
+    const entered = G.rows.filter((r) => r.status === 'Inside' || r.status === 'Out').length, out = G.rows.filter((r) => r.status === 'Out').length;
+    $('gsum').textContent = `${G.rows.length} guests · ${entered} entered (${out} temporarily out) · roster checksum #${info ? info.hash.slice(0, 6) : '?'} (phones must show the same; if not, tap Sync roster on the scanner) · synced ${new Date().toLocaleTimeString()}`;
     renderGuests();
   } catch (e) { $('gsum').textContent = `Could not load: ${e.message}`; }
   $('gsync').disabled = false;

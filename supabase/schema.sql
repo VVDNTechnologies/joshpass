@@ -17,6 +17,10 @@ create table if not exists public.tickets (
   scan_id     text,
   replaced_by text
 );
+-- Temporary exit / re-entry: 'outside' is true while a guest who has entered is out. status stays USED (= has entered).
+alter table public.tickets add column if not exists outside   boolean not null default false;
+alter table public.tickets add column if not exists out_at    timestamptz;
+alter table public.tickets add column if not exists reentries integer not null default 0;
 create index if not exists tickets_emp_idx  on public.tickets (emp_id);
 create index if not exists tickets_used_idx on public.tickets (used_at) where used_at is not null;
 
@@ -37,6 +41,10 @@ create table if not exists public.scan_log (
   raw         text check (raw is null or length(raw) <= 100)
 );
 create index if not exists scan_log_ts_idx on public.scan_log (ts);
+-- NOT_INSIDE: an exit scan for a guest who never entered or is already out.
+alter table public.scan_log drop constraint if exists scan_log_result_check;
+alter table public.scan_log add constraint scan_log_result_check
+  check (result in ('DUPLICATE', 'BAD_SIG', 'REVOKED', 'NOT_FOUND', 'OFFLINE_OK', 'NOT_INSIDE'));
 
 create table if not exists public.devices (
   device_id      text primary key,
@@ -88,8 +96,10 @@ $$;
 -- sees ISSUED and wins, the other gets DUPLICATE. Idempotent on p_scan_id (a phone that timed out and
 -- then re-sends the same scan gets OK/OFFLINE_OK again instead of DUPLICATE).
 -- p_used_at = null for a live scan; the scan time when flushing an offline queue.
+-- p_dir 'in' (default): first entry, or re-entry for a guest who is temporarily out. 'out': mark a guest who is inside as out.
+drop function if exists public.checkin(text, text, text, text, text, timestamptz);
 create or replace function public.checkin(
-  p_ticket_id text, p_emp_id text, p_scan_id text, p_gate text, p_device text, p_used_at timestamptz default null
+  p_ticket_id text, p_emp_id text, p_scan_id text, p_gate text, p_device text, p_used_at timestamptz default null, p_dir text default 'in'
 ) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare
@@ -97,19 +107,24 @@ declare
   op     text := auth.jwt() ->> 'email';
   off    boolean := p_used_at is not null;
   okres  text := case when p_used_at is not null then 'OFFLINE_OK' else 'OK' end;
+  at_ts  timestamptz;
   res    text;
   why    text;
   has_t  boolean;
   out    jsonb;
+  who    jsonb;
 begin
   if not public.is_operator() then raise exception 'not_allowed' using errcode = '42501'; end if;
   if p_ticket_id is null or p_emp_id is null or length(p_ticket_id) > 16 or length(p_emp_id) > 16
-     or coalesce(length(p_gate), 99) > 16 or coalesce(length(p_device), 99) > 32 or coalesce(length(p_scan_id), 99) > 64 then
+     or coalesce(length(p_gate), 99) > 16 or coalesce(length(p_device), 99) > 32 or coalesce(length(p_scan_id), 99) > 64
+     or p_dir not in ('in', 'out') then
     raise exception 'bad_request' using errcode = '22023';
   end if;
+  at_ts := case when p_used_at is null then now() else least(now(), greatest(p_used_at, now() - interval '1 day')) end;
 
   select * into t from public.tickets where ticket_id = p_ticket_id for update;
   has_t := found;
+  who := case when has_t then jsonb_build_object('name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id) else '{}'::jsonb end;
 
   if not has_t then
     res := 'NOT_FOUND';
@@ -117,31 +132,38 @@ begin
     res := 'BAD_SIG'; why := 'EMP_MISMATCH';
   elsif t.status = 'REVOKED' then
     res := 'REVOKED';
+  elsif t.scan_id = p_scan_id then
+    -- the same scan sent again (phone timed out and retried): repeat the answer, change nothing
+    return jsonb_build_object('result', okres, 'dir', case when t.outside then 'out' else 'in' end, 'replay', true) || who;
+  elsif p_dir = 'out' then
+    if t.status = 'USED' and not t.outside then
+      update public.tickets set outside = true, out_at = at_ts, scan_id = p_scan_id, gate_id = p_gate, device_id = p_device, operator = op
+       where ticket_id = p_ticket_id;
+      return jsonb_build_object('result', okres, 'dir', 'out') || who;
+    end if;
+    res := 'NOT_INSIDE'; why := case when t.status = 'USED' then 'ALREADY_OUT' else 'NEVER_ENTERED' end;
   elsif t.status = 'USED' then
-    if t.scan_id = p_scan_id then
-      return jsonb_build_object('result', okres, 'name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id, 'replay', true);
+    if t.outside then
+      update public.tickets set outside = false, reentries = reentries + 1, scan_id = p_scan_id, gate_id = p_gate, device_id = p_device, operator = op
+       where ticket_id = p_ticket_id;
+      return jsonb_build_object('result', okres, 'dir', 'in', 'reentry', true) || who;
     end if;
     res := 'DUPLICATE';
   else
     update public.tickets
-       set status = 'USED',
-           used_at = case when p_used_at is null then now()
-                          else least(now(), greatest(p_used_at, now() - interval '1 day')) end,
+       set status = 'USED', used_at = at_ts, outside = false,
            gate_id = p_gate, device_id = p_device, scan_id = p_scan_id, operator = op
      where ticket_id = p_ticket_id;
-    return jsonb_build_object('result', okres, 'name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id);
+    return jsonb_build_object('result', okres, 'dir', 'in') || who;
   end if;
 
   insert into public.scan_log (scan_id, ticket_id, emp_id, gate_id, device_id, operator, result, reason, offline, offline_dup, first_gate)
   values (p_scan_id, p_ticket_id, p_emp_id, p_gate, p_device, op, res, why, off, off and res = 'DUPLICATE', t.gate_id)
   on conflict (scan_id) do nothing;
 
-  out := jsonb_build_object('result', res, 'reason', why);
-  if has_t then
-    out := out || jsonb_build_object('name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id);
-    if res = 'DUPLICATE' then
-      out := out || jsonb_build_object('used_at', (extract(epoch from t.used_at) * 1000)::bigint, 'gate_id', t.gate_id);
-    end if;
+  out := jsonb_build_object('result', res, 'reason', why) || who;
+  if res = 'DUPLICATE' then
+    out := out || jsonb_build_object('used_at', (extract(epoch from t.used_at) * 1000)::bigint, 'gate_id', t.gate_id);
   end if;
   return out;
 end $$;
@@ -188,6 +210,7 @@ begin
   return jsonb_build_object(
     'total',   (select count(*) from public.tickets where status in ('ISSUED', 'USED')),
     'entered', (select count(*) from public.tickets where status = 'USED'),
+    'inside',  (select count(*) from public.tickets where status = 'USED' and not outside),
     'ok', coalesce((select jsonb_agg(jsonb_build_object('gate_id', gate_id, 't', b, 'n', n)) from (
         select gate_id, (extract(epoch from date_bin('5 minutes', used_at, timestamptz 'epoch')) * 1000)::bigint as b, count(*) as n
           from public.tickets where used_at >= since group by 1, 2) x), '[]'),
@@ -202,12 +225,12 @@ end $$;
 
 -- Lock function execution down to signed-in users (the functions check the domain themselves).
 revoke all on function public.is_operator(), public.is_admin(), public.is_manager(),
-  public.checkin(text, text, text, text, text, timestamptz),
+  public.checkin(text, text, text, text, text, timestamptz, text),
   public.log_event(text, text, text, text, text),
   public.heartbeat(text, text, integer, text, integer, integer, timestamptz),
   public.dashboard_snapshot(integer) from public, anon;
 grant execute on function public.is_operator(), public.is_admin(), public.is_manager(),
-  public.checkin(text, text, text, text, text, timestamptz),
+  public.checkin(text, text, text, text, text, timestamptz, text),
   public.log_event(text, text, text, text, text),
   public.heartbeat(text, text, integer, text, integer, integer, timestamptz),
   public.dashboard_snapshot(integer) to authenticated;
@@ -266,7 +289,8 @@ declare n_t integer := 0;
 begin
   if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
   if p_scope = 'scans' then
-    update public.tickets set status = 'ISSUED', used_at = null, gate_id = null, device_id = null, operator = null, scan_id = null
+    update public.tickets set status = 'ISSUED', used_at = null, gate_id = null, device_id = null, operator = null, scan_id = null,
+           outside = false, out_at = null, reentries = 0
      where status = 'USED';
     get diagnostics n_t = row_count;
   elsif p_scope = 'all' then
@@ -321,10 +345,10 @@ language plpgsql stable security definer set search_path = public as $$
 begin
   if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
   return coalesce((
-    select jsonb_agg(jsonb_build_array(emp_id, name, dept, location, status, (extract(epoch from used_at) * 1000)::bigint, gate_id)
+    select jsonb_agg(jsonb_build_array(emp_id, name, dept, location, status, (extract(epoch from used_at) * 1000)::bigint, gate_id, outside, reentries)
                      order by emp_id collate "C")
     from (
-      select distinct on (emp_id collate "C") emp_id, name, dept, location, status, used_at, gate_id
+      select distinct on (emp_id collate "C") emp_id, name, dept, location, status, used_at, gate_id, outside, reentries
         from public.tickets
        where emp_id collate "C" > coalesce(p_after, '')
        order by emp_id collate "C", (status = 'USED') desc, (status = 'REVOKED'), issued_at desc

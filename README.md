@@ -19,6 +19,7 @@ legacy-firebase/  the old Firestore rules/config, kept for reference only
   Two desks racing for the same ticket: one wins, the other gets DUPLICATE. Calling it again with the same scan id returns the first result.
 - Failures (DUPLICATE, REVOKED, NOT_FOUND, ...) and offline duplicates are written to `scan_log` by the function itself; a good scan is recorded
   on the ticket. Phones send a heartbeat every 60 s (dashboard flags > 150 s) with their p95 scan time.
+- **Temporary exit / re-entry:** the scanner bar has an ENTRY / EXIT button (always starts on ENTRY). An EXIT scan marks a guest who is inside as out; an ENTRY scan for a guest who is out is accepted as a re-entry. Entering twice without exiting is still a DUPLICATE; exiting someone who is out or never entered is `NOT_INSIDE`. The dashboard shows "Inside now" and who is out.
 - No answer in 3 s -> the phone accepts a validly signed ticket (amber), blocks repeats locally, and syncs later.
 - **Roster pre-load:** employee details (name, dept, location) come from the CSV into the `tickets` table. Before the event, on office Wi-Fi, each
   phone signs in and taps **Sync roster** (about 8000 people, under 1 MB, kept in the phone's IndexedDB and checked against a server checksum).

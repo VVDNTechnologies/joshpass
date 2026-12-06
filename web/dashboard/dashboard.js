@@ -7,7 +7,7 @@ const configured = !SUPABASE_URL.includes('YOUR-PROJECT-REF');
 const sb = createClient(configured ? SUPABASE_URL : 'https://invalid.supabase.co', SUPABASE_ANON_KEY);
 
 const WINDOW_MIN = 60, BIN_MS = 5 * 60e3;
-const FAILS = ['DUPLICATE', 'BAD_SIG', 'REVOKED', 'NOT_FOUND'];
+const FAILS = ['DUPLICATE', 'BAD_SIG', 'REVOKED', 'NOT_FOUND', 'NOT_INSIDE'];
 const COLORS = ['#60a5fa', '#34d399', '#f472b6', '#fbbf24', '#a78bfa', '#f87171', '#2dd4bf', '#fb923c', '#a3e635', '#e879f9', '#38bdf8', '#94a3b8'];
 
 $('signin').onclick = async () => {
@@ -38,7 +38,7 @@ async function refresh() {
   if (error || !data) return;
   state.snapNow = data.now;
   state.skew = data.now - Date.now(); // use the database clock so heartbeat ages are right even if this laptop's clock is off
-  state.total = data.total; state.entered = data.entered;
+  state.total = data.total; state.entered = data.entered; state.inside = data.inside;
   state.ok = data.ok;          // [{ gate_id, t (5-min bin start, ms), n }]
   state.logs = data.logs;
   state.devices = data.devices;
@@ -68,6 +68,7 @@ function render() {
   $('entered').textContent = entered; $('total').textContent = total || '-';
   const pct = total ? Math.round((entered / total) * 1000) / 10 : 0;
   $('pct').textContent = total ? `${pct}%` : ''; $('barfill').style.width = `${Math.min(100, pct)}%`;
+  $('inside').textContent = state.inside == null ? '' : `Inside now: ${state.inside} · temporarily out: ${entered - state.inside}`;
   $('upd').textContent = state.auto ? `updated ${hhmmss(now)}` : `auto-refresh off · data as of ${hhmmss(now)}`;
 
   const logs = state.logs;
@@ -139,8 +140,8 @@ async function loadParticipants() {
     if (data.length < 5000) break;
     after = data[data.length - 1][0];
   }
-  P.rows = rows.map(([emp_id, name, dept, location, st, used_at, gate]) =>
-    ({ emp_id, name, dept, location, status: st === 'USED' ? 'Entered' : st === 'REVOKED' ? 'Revoked' : 'Not entered', used_at, gate: gate || '' }));
+  P.rows = rows.map(([emp_id, name, dept, location, st, used_at, gate, outside, reentries]) =>
+    ({ emp_id, name, dept, location, status: st === 'USED' ? (outside ? 'Out' : 'Inside') : st === 'REVOKED' ? 'Revoked' : 'Not entered', used_at, gate: gate || '', reentries: reentries || 0 }));
   const cur = $('pdept').value;
   $('pdept').innerHTML = '<option value="">All departments</option>' + [...new Set(P.rows.map((r) => r.dept).filter(Boolean))].sort()
     .map((d) => `<option${d === cur ? ' selected' : ''} value="${esc(d)}">${esc(d)}</option>`).join('');
@@ -148,8 +149,8 @@ async function loadParticipants() {
 }
 function renderParticipants() {
   const q = $('psearch').value.trim().toLowerCase(), sf = $('pstatus').value, df = $('pdept').value;
-  const want = { entered: 'Entered', pending: 'Not entered', revoked: 'Revoked' }[sf];
-  let rows = P.rows.filter((r) => (!want || r.status === want) && (!df || r.dept === df) &&
+  const want = { inside: ['Inside'], out: ['Out'], entered: ['Inside', 'Out'], pending: ['Not entered'], revoked: ['Revoked'] }[sf];
+  let rows = P.rows.filter((r) => (!want || want.includes(r.status)) && (!df || r.dept === df) &&
     (!q || `${r.emp_id} ${r.name} ${r.dept} ${r.location} ${r.gate}`.toLowerCase().includes(q)));
   const k = P.sort;
   rows.sort((a, b) => {
@@ -163,7 +164,7 @@ function renderParticipants() {
   $('pcount').textContent = `(${rows.length} of ${P.rows.length})`;
   $('plist').innerHTML = '<tr>' + PCOLS.map(([c, l]) => `<th class="s" data-c="${c}">${l}${k === c ? (P.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('') + '</tr>' +
     (slice.map((r) => `<tr><td>${esc(r.emp_id)}</td><td>${esc(r.name)}</td><td>${esc(r.dept)}</td><td>${esc(r.location)}</td>` +
-      `<td class="${r.status === 'Entered' ? 'ok' : r.status === 'Revoked' ? 'bad' : ''}">${r.status}</td><td>${r.used_at ? hhmmss(r.used_at) : '-'}</td><td>${esc(r.gate || '-')}</td></tr>`).join('') ||
+      `<td class="${r.status === 'Inside' ? 'ok' : r.status === 'Out' ? 'warn' : r.status === 'Revoked' ? 'bad' : ''}">${r.status}${r.reentries ? ` (${r.reentries}× back)` : ''}</td><td>${r.used_at ? hhmmss(r.used_at) : '-'}</td><td>${esc(r.gate || '-')}</td></tr>`).join('') ||
       '<tr><td colspan="7">No matches</td></tr>');
   $('ppage').textContent = `Page ${P.page + 1} / ${pages}`;
   $('pprev').disabled = P.page === 0; $('pnext').disabled = P.page >= pages - 1;

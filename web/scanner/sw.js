@@ -1,5 +1,5 @@
 // Cache app shell + SDKs so the scanner reloads with no network. Only same-origin and CDN GETs are cached; Supabase API calls (POST) are never touched.
-const CACHE = 'scanner-v6';
+const CACHE = 'scanner-v7';
 const SHELL = ['./', './scanner.js', './roster.js', './manifest.webmanifest', './icon.svg', '../config.js'];
 const HOSTS = ['cdn.jsdelivr.net', 'unpkg.com'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });

@@ -83,6 +83,31 @@ begin
   assert (r->>'total')::int = base_total + 3 + 1 and (r->>'entered')::int = base_entered + 3, 'snapshot counts: ' || r::text;
   assert jsonb_array_length(r->'devices') >= 1 and jsonb_array_length(r->'logs') >= 3, 'snapshot lists';
   assert (select sum((x->>'n')::int) from jsonb_array_elements(r->'ok') x) = base_bins + 3, 'snapshot bins';
+
+  -- temporary exit / re-entry (T6 starts ISSUED, never entered)
+  insert into public.tickets (ticket_id, emp_id, name) values ('T6', '6', 'F. Roy');
+  perform set_config('request.jwt.claims', op, true);
+  r := public.checkin('T6', '6', 'o0', 'G1', 'D1', null, 'out');
+  assert r->>'result' = 'NOT_INSIDE' and r->>'reason' = 'NEVER_ENTERED', 'exit before entry refused: ' || r::text;
+  r := public.checkin('T6', '6', 'o1', 'G1', 'D1');
+  assert r->>'result' = 'OK' and r->>'dir' = 'in', 'first entry: ' || r::text;
+  r := public.checkin('T6', '6', 'o2', 'G1', 'D1');
+  assert r->>'result' = 'DUPLICATE', 'second entry while inside is a duplicate: ' || r::text;
+  r := public.checkin('T6', '6', 'o3', 'G2', 'D2', null, 'out');
+  assert r->>'result' = 'OK' and r->>'dir' = 'out', 'exit: ' || r::text;
+  r := public.checkin('T6', '6', 'o3', 'G2', 'D2', null, 'out');
+  assert (r->>'replay')::boolean and r->>'dir' = 'out', 'exit replay is idempotent: ' || r::text;
+  r := public.checkin('T6', '6', 'o4', 'G2', 'D2', null, 'out');
+  assert r->>'result' = 'NOT_INSIDE' and r->>'reason' = 'ALREADY_OUT', 'second exit refused: ' || r::text;
+  perform set_config('request.jwt.claims', adm, true);
+  assert (public.dashboard_snapshot()->>'inside')::int = (public.dashboard_snapshot()->>'entered')::int - 1, 'inside excludes guests who are out';
+  assert (select (x->>7)::boolean from jsonb_array_elements(public.participants('', 5000)) x where x->>0 = '6'), 'participants shows outside';
+  perform set_config('request.jwt.claims', op, true);
+  r := public.checkin('T6', '6', 'o5', 'G1', 'D1');
+  assert r->>'result' = 'OK' and (r->>'reentry')::boolean, 're-entry: ' || r::text;
+  r := public.checkin('T6', '6', 'o6', 'G1', 'D1');
+  assert r->>'result' = 'DUPLICATE', 'inside again, a repeat is a duplicate: ' || r::text;
+  assert (select reentries from public.tickets where ticket_id = 'T6') = 1, 'reentries counted';
   raise notice 'ALL SQL TESTS PASSED';
 end $$;
 rollback;

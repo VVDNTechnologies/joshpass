@@ -121,8 +121,11 @@ const who = (r) => (r.emp_id ? `Emp ID ${r.emp_id}` : '');
 const where = (r) => [r.dept, r.location].filter(Boolean).join(' · ');
 function view(r) {
   switch (r.result) {
-    case 'OK': return { cls: 'OK', big: '✓', name: r.name, meta: who(r), sub: where(r), ok: true };
-    case 'OFFLINE_OK': return { cls: 'OFFLINE_OK', big: '✓', name: r.name || `Emp ID ${r.emp_id}`, meta: r.name ? who(r) : '', sub: [where(r), 'Offline - will sync'].filter(Boolean).join(' · '), ok: true };
+    case 'OK':
+      if (r.dir === 'out') return { cls: 'OUT', big: '←', name: r.name, meta: who(r), sub: ['OUT - can come back in', where(r)].filter(Boolean).join(' · '), ok: true };
+      return { cls: 'OK', big: '✓', name: r.name, meta: who(r), sub: [r.reentry ? 'Welcome back (re-entry)' : '', where(r)].filter(Boolean).join(' · '), ok: true };
+    case 'NOT_INSIDE': return { cls: 'FAIL', big: '✗', name: r.name || 'Not inside', meta: who(r), sub: r.reason === 'ALREADY_OUT' ? 'Already marked out' : 'Has not entered yet', ok: false };
+    case 'OFFLINE_OK': return { cls: 'OFFLINE_OK', big: r.dir === 'out' ? '←' : '✓', name: r.name || `Emp ID ${r.emp_id}`, meta: r.name ? who(r) : '', sub: [r.dir === 'out' ? 'OUT' : '', where(r), 'Offline - will sync'].filter(Boolean).join(' · '), ok: true };
     case 'DUPLICATE': return { cls: 'FAIL', big: '✗', name: r.name || 'Already used', meta: who(r), sub: r.used_at ? `Used at ${r.gate_id || '?'}, ${fmtTime(r.used_at)}` : [where(r), r.sub || 'Already used'].filter(Boolean).join(' · '), ok: false };
     case 'REVOKED': return { cls: 'FAIL', big: '✗', name: r.name || 'Ticket replaced', meta: who(r), sub: 'Ticket replaced - send to help desk', ok: false };
     case 'AUTH': return { cls: 'FAIL', big: '!', name: 'Sign-in problem', sub: r.sub || 'Sign in again', ok: false };
@@ -142,17 +145,17 @@ function show(r) {
   navigator.vibrate && navigator.vibrate(v.ok ? 80 : [200, 80, 200]);
   showing = true;
   setTimeout(() => { el.style.display = 'none'; showing = false; }, RESULT_MS);
-  if (r.result === 'OK' || r.result === 'OFFLINE_OK') { accepted++; $('count').textContent = `${accepted} in`; }
+  if (r.result === 'OK' || r.result === 'OFFLINE_OK') { accepted += r.dir === 'out' ? -1 : (r.reentry ? 0 : 1); $('count').textContent = `${accepted} net in`; }
 }
 
 // ---- check-in: one atomic database function (see supabase/schema.sql). Two desks racing for a ticket: exactly one wins. ----
 // usedAtMs = null for a live scan (server time); a past time when flushing an offline scan.
 // The function also records failures (DUPLICATE / REVOKED / ...) in scan_log, so the phone does not have to.
 const AUTH_CODES = new Set(['42501', 'PGRST301', 'PGRST302']);
-async function checkIn(v, scanId, usedAtMs, g, d) {
+async function checkIn(v, scanId, usedAtMs, g, d, dir = 'in') {
   const { data, error } = await sb.rpc('checkin', {
     p_ticket_id: v.ticket_id, p_emp_id: v.emp_id, p_scan_id: scanId, p_gate: g, p_device: d,
-    p_used_at: usedAtMs ? new Date(usedAtMs).toISOString() : null,
+    p_used_at: usedAtMs ? new Date(usedAtMs).toISOString() : null, p_dir: dir,
   });
   if (error) {
     const auth = AUTH_CODES.has(error.code) || error.status === 401 || error.status === 403;
@@ -185,22 +188,23 @@ async function onScan(text) {
     return;
   }
 
+  const dir = mode;
   try {
-    const r = await withTimeout(checkIn(v, id, null, gate, device), SERVER_TIMEOUT_MS);
+    const r = await withTimeout(checkIn(v, id, null, gate, device, dir), SERVER_TIMEOUT_MS);
     latencies.push(Math.round(performance.now() - t0)); latencies = latencies.slice(-50);
     lastScanAt = Date.now();
-    if (r.result === 'OK') { seen.add(v.ticket_id); persist(); }
+    if (r.result === 'OK') { if (r.dir === 'out') seen.delete(v.ticket_id); else seen.add(v.ticket_id); persist(); }
     show(r);
   } catch (e) {
     if (e.code === 'auth') return show({ result: 'AUTH', sub: 'Not allowed - sign in with your company account' });
     // No answer within 3 s (or network down): signature is already valid, so accept; this phone blocks repeats.
     lastScanAt = Date.now();
     const p = roster.get(v.emp_id) || {};
-    if (seen.has(v.ticket_id)) return show({ result: 'DUPLICATE', emp_id: v.emp_id, name: p.name || `Emp ID ${v.emp_id}`, dept: p.dept, location: p.location, sub: 'Already scanned on this phone' });
-    seen.add(v.ticket_id);
-    queue.push({ qr: text, client_scan_id: id, scanned_at: Date.now(), gate_id: gate, device_id: device });
+    if (dir === 'in' && seen.has(v.ticket_id)) return show({ result: 'DUPLICATE', emp_id: v.emp_id, name: p.name || `Emp ID ${v.emp_id}`, dept: p.dept, location: p.location, sub: 'Already scanned on this phone' });
+    if (dir === 'in') seen.add(v.ticket_id); else seen.delete(v.ticket_id); // the server settles re-entry / not-inside when this syncs
+    queue.push({ qr: text, client_scan_id: id, scanned_at: Date.now(), gate_id: gate, device_id: device, dir });
     persist(); updateQueueLbl();
-    show({ result: 'OFFLINE_OK', emp_id: v.emp_id, name: p.name, dept: p.dept, location: p.location });
+    show({ result: 'OFFLINE_OK', dir, emp_id: v.emp_id, name: p.name, dept: p.dept, location: p.location });
   }
 }
 
@@ -217,7 +221,7 @@ async function sync() {
       const m = RE.exec(q.qr);
       if (m) {
         // flush with the gate/device the scan happened at; the database logs duplicates / revoked itself
-        const r = await withTimeout(checkIn({ ticket_id: m[2], emp_id: m[3] }, q.client_scan_id, q.scanned_at, q.gate_id, q.device_id), 10000);
+        const r = await withTimeout(checkIn({ ticket_id: m[2], emp_id: m[3] }, q.client_scan_id, q.scanned_at, q.gate_id, q.device_id, q.dir || 'in'), 10000);
         if (r.result === 'DUPLICATE') dups++;
       }
       queue.shift(); persist(); updateQueueLbl();
@@ -242,9 +246,17 @@ async function heartbeat() {
   }
 }
 
+// ---- entry / exit mode (temporary out and back in): tap the bar button to switch. Always starts in ENTRY. ----
+let mode = 'in';
+function setMode(m) {
+  mode = m;
+  const b = $('mode'); b.textContent = m === 'in' ? 'ENTRY' : 'EXIT'; b.className = m === 'in' ? 'in' : 'out';
+}
+$('mode').onclick = () => setMode(mode === 'in' ? 'out' : 'in');
+
 // ---- start ----
 async function begin(g, d) {
-  gate = g; device = d;
+  gate = g; device = d; setMode('in');
   $('login').style.display = 'none'; $('app').style.display = 'block';
   $('gateLbl').textContent = `${gate} · ${device}`;
   updateQueueLbl();
