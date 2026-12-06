@@ -76,3 +76,27 @@ download the CSV, or email each employee their QR (inline image + PNG attachment
 ## Tests
 `npm test` covers ticket signing. `npm run test:sql` covers the check-in logic and access rules against the real database (rolls back).
 Not covered: the browser, the camera, Google sign-in - do the load test from the rollout plan before the event.
+
+## Pass delivery: email and WhatsApp
+
+Guests can get their QR pass by email, from the WhatsApp bot, or both. Contact details live on the ticket: CSV columns `email` and `phone`
+(`emp_id,name,dept,location,email,phone`; only emp_id and name are required). Phones are stored as digits with the country code
+(`919876543210`); numbers without one get the "Default country code" on the admin page (CLI: `DEFAULT_COUNTRY_CODE`, default 91).
+When the admin page uploads tickets it also stores each ticket's signed QR text (public data; the private key stays in the browser).
+
+- **Email:** admin page > *Pass delivery* > **Queue invites** marks every guest with an email who has not yet been emailed and has not fetched
+  the pass on WhatsApp. Then, on the PC that has `SMTP_*` / `MAIL_FROM` / `EVENT_NAME` / `EVENT_DATE` in `.env`, run `npm run send-invites`
+  (`-- --dry-run` to see the count, `-- --test-to me@company.com` to send one test mail, `-- --limit 50`). Each sent guest gets `invite_sent_on_email`;
+  failures stay queued, run it again. Guests without an email just use WhatsApp.
+- **WhatsApp bot** (`supabase/functions/whatsapp-webhook`, guests ask, the bot answers; it never sends first):
+  1. Meta for Developers: create an app with the *WhatsApp* product, add the event number, note the **Phone number ID**, a permanent **access token**
+     (system user) and the **App secret**.
+  2. `supabase functions deploy whatsapp-webhook --no-verify-jwt`, then
+     `supabase secrets set WHATSAPP_TOKEN=... WHATSAPP_PHONE_NUMBER_ID=... WHATSAPP_VERIFY_TOKEN=<any long random string> WHATSAPP_APP_SECRET=...`
+  3. In the Meta app: WhatsApp > Configuration > Webhook: callback URL `https://<project-ref>.supabase.co/functions/v1/whatsapp-webhook`, the same verify token,
+     subscribe to **messages**.
+  4. Admin page > *WhatsApp bot*: fill in event name, date, INFO and HELP texts and tick **Bot enabled**.
+  A guest whose number is on the list gets their QR as an image for any message; `INFO` / `HELP` give the texts you set. Unknown numbers are told to
+  contact the help desk; one number shared by two employees is refused; 5 passes per number per hour. Replying within 24 hours of the guest's
+  message is free-form and needs no template.
+

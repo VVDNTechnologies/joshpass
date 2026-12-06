@@ -21,6 +21,15 @@ create table if not exists public.tickets (
 alter table public.tickets add column if not exists outside   boolean not null default false;
 alter table public.tickets add column if not exists out_at    timestamptz;
 alter table public.tickets add column if not exists reentries integer not null default 0;
+-- Contact details and the signed QR text (public data: it is what is printed on the card; the private key is never stored).
+-- email/phone are never sent to scanner phones or the dashboard. phone = digits only with country code, e.g. 919876543210.
+alter table public.tickets add column if not exists email                text;
+alter table public.tickets add column if not exists phone                text;
+alter table public.tickets add column if not exists qr                   text;
+alter table public.tickets add column if not exists invite_requested_at  timestamptz;  -- admin asked for an email; scripts/send-invites.js sends it
+alter table public.tickets add column if not exists invite_sent_on_email timestamptz;
+alter table public.tickets add column if not exists whatsapp_sent_on     timestamptz;  -- the guest fetched the pass from the WhatsApp bot
+create index if not exists tickets_phone_idx on public.tickets (phone) where phone is not null;
 create index if not exists tickets_emp_idx  on public.tickets (emp_id);
 create index if not exists tickets_used_idx on public.tickets (used_at) where used_at is not null;
 
@@ -62,12 +71,34 @@ create table if not exists public.admins (email text primary key);
 -- viewer: dashboard only. manager: dashboard + admin page (upload tickets, clear data). Existing rows become managers.
 alter table public.admins add column if not exists role text not null default 'manager' check (role in ('viewer', 'manager'));
 
+-- WhatsApp bot (Edge Function whatsapp-webhook, service role only).
+create table if not exists public.bot_settings (
+  id          integer primary key default 1 check (id = 1),
+  enabled     boolean not null default false,
+  event_name  text not null default '',
+  event_date  text not null default '',
+  info_text   text not null default '',
+  help_text   text not null default ''
+);
+insert into public.bot_settings (id) values (1) on conflict do nothing;
+create table if not exists public.wa_log (
+  id     bigserial primary key,
+  ts     timestamptz not null default now(),
+  phone  text,
+  msg_id text unique,
+  kind   text not null,
+  result text
+);
+create index if not exists wa_log_phone_ts_idx on public.wa_log (phone, ts);
+
 alter table public.tickets  enable row level security;
+alter table public.bot_settings enable row level security;
+alter table public.wa_log       enable row level security;
 alter table public.scan_log enable row level security;
 alter table public.devices  enable row level security;
 alter table public.admins   enable row level security;
 -- No policies on purpose: anon/authenticated get nothing. Belt and braces:
-revoke all on public.tickets, public.scan_log, public.devices, public.admins from anon, authenticated;
+revoke all on public.tickets, public.scan_log, public.devices, public.admins, public.bot_settings, public.wa_log from anon, authenticated;
 
 -- ---------------------------------------------------------------------------------------------
 -- Who may call what. Edit the domain list here to change who can operate a scanner.
@@ -261,25 +292,172 @@ end $$;
 -- otherwise the new ticket is inserted. -> [{emp_id, ticket_id, status: 'created' | 'existing' | 'used'}]
 create or replace function public.admin_issue_tickets(p_rows jsonb) returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare r jsonb; live public.tickets; out jsonb := '[]'::jsonb;
+declare r jsonb; live public.tickets; out jsonb := '[]'::jsonb; em text; ph text;
 begin
   if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
   if jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) > 1000 then raise exception 'bad_request'; end if;
   for r in select * from jsonb_array_elements(p_rows) loop
+    em := nullif(lower(btrim(coalesce(r ->> 'email', ''))), '');
+    if em is not null and em !~ '^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$' then em := null; end if;
+    ph := nullif(regexp_replace(coalesce(r ->> 'phone', ''), '\D', '', 'g'), '');
+    if ph is not null and ph !~ '^[0-9]{8,15}$' then ph := null; end if;
     select * into live from public.tickets
      where emp_id = r ->> 'emp_id' and status in ('ISSUED', 'USED')
      order by (status = 'USED') desc, issued_at desc limit 1;
     if found then
+      -- an existing guest keeps the ticket; a re-upload may fill in or correct the contact details
+      update public.tickets set email = coalesce(em, email), phone = coalesce(ph, phone) where ticket_id = live.ticket_id;
       out := out || jsonb_build_object('emp_id', r ->> 'emp_id', 'ticket_id', live.ticket_id,
                                        'status', case when live.status = 'USED' then 'used' else 'existing' end);
     else
-      insert into public.tickets (ticket_id, emp_id, name, dept, location)
-      values (r ->> 'ticket_id', r ->> 'emp_id', r ->> 'name', coalesce(r ->> 'dept', ''), coalesce(r ->> 'location', ''));
+      insert into public.tickets (ticket_id, emp_id, name, dept, location, email, phone)
+      values (r ->> 'ticket_id', r ->> 'emp_id', r ->> 'name', coalesce(r ->> 'dept', ''), coalesce(r ->> 'location', ''), em, ph);
       out := out || jsonb_build_object('emp_id', r ->> 'emp_id', 'ticket_id', r ->> 'ticket_id', 'status', 'created');
     end if;
   end loop;
   return out;
 end $$;
+
+-- Stores the signed QR text made in the browser, so the WhatsApp bot and the email script can deliver it without the private key.
+-- The text must belong to the ticket (ticket id and employee id inside it match the row).
+create or replace function public.admin_store_qr(p_rows jsonb) returns integer
+language plpgsql security definer set search_path = public as $$
+declare n integer;
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) > 1000 then raise exception 'bad_request'; end if;
+  update public.tickets t set qr = x.qr
+    from jsonb_to_recordset(p_rows) as x(ticket_id text, qr text)
+   where t.ticket_id = x.ticket_id and t.status <> 'REVOKED' and length(x.qr) <= 200
+     and split_part(x.qr, '|', 2) = t.ticket_id and split_part(x.qr, '|', 3) = t.emp_id;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+-- Who has been reached, for the admin page. "eligible" = has an email and a QR, and has not been emailed or fetched it on WhatsApp.
+create or replace function public.admin_contact_stats() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  return (select jsonb_build_object(
+    'total',      count(*),
+    'with_email', count(*) filter (where email is not null),
+    'with_phone', count(*) filter (where phone is not null),
+    'no_email',   count(*) filter (where email is null),
+    'no_contact', count(*) filter (where email is null and phone is null),
+    'emailed',    count(*) filter (where invite_sent_on_email is not null),
+    'whatsapp',   count(*) filter (where whatsapp_sent_on is not null),
+    'queued',     count(*) filter (where invite_requested_at is not null and invite_sent_on_email is null),
+    'missing_qr', count(*) filter (where qr is null),
+    'eligible',   count(*) filter (where email is not null and qr is not null and invite_sent_on_email is null and whatsapp_sent_on is null))
+  from public.tickets where status in ('ISSUED', 'USED'));
+end $$;
+
+-- Queue an email for everyone eligible. Nothing is sent from here: run `npm run send-invites` on the PC that has the SMTP settings.
+create or replace function public.admin_request_invites() returns integer
+language plpgsql security definer set search_path = public as $$
+declare n integer;
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  update public.tickets set invite_requested_at = coalesce(invite_requested_at, now())
+   where status in ('ISSUED', 'USED') and email is not null and qr is not null
+     and invite_sent_on_email is null and whatsapp_sent_on is null;
+  select count(*) into n from public.tickets where invite_requested_at is not null and invite_sent_on_email is null and status in ('ISSUED', 'USED');
+  return n;
+end $$;
+
+create or replace function public.admin_cancel_invites() returns integer
+language plpgsql security definer set search_path = public as $$
+declare n integer;
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  update public.tickets set invite_requested_at = null where invite_requested_at is not null and invite_sent_on_email is null;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+-- WhatsApp bot settings and counters for the admin page.
+create or replace function public.admin_get_bot() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  return (select to_jsonb(b) from public.bot_settings b)
+      || jsonb_build_object(
+           'passes_sent',  (select count(*) from public.wa_log where kind = 'pass_sent'),
+           'pass_failed',  (select count(*) from public.wa_log where kind = 'pass_failed'),
+           'unregistered', (select count(*) from public.wa_log where kind = 'unregistered'));
+end $$;
+
+create or replace function public.admin_set_bot(p_enabled boolean, p_event_name text, p_event_date text, p_info text, p_help text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_manager() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  update public.bot_settings set enabled = coalesce(p_enabled, false), event_name = left(coalesce(p_event_name, ''), 100),
+         event_date = left(coalesce(p_event_date, ''), 100), info_text = left(coalesce(p_info, ''), 1000), help_text = left(coalesce(p_help, ''), 500)
+   where id = 1;
+end $$;
+
+-- The bot (Edge Function, service role): one call per incoming WhatsApp message -> what to answer.
+-- action: duplicate | disabled | help | unregistered | ambiguous | rate_limited | no_pass | info | pass
+create or replace function public.bot_handle(p_phone text, p_msg_id text, p_text text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare ph text := regexp_replace(coalesce(p_phone, ''), '\D', '', 'g'); cmd text := lower(btrim(coalesce(p_text, '')));
+        b public.bot_settings; n_emp integer; t public.tickets; act text; out jsonb;
+begin
+  if ph !~ '^[0-9]{8,15}$' then raise exception 'bad_phone' using errcode = '22023'; end if;
+  if p_msg_id is not null then
+    insert into public.wa_log (phone, msg_id, kind, result) values (ph, p_msg_id, 'in', 'received') on conflict (msg_id) do nothing;
+    if not found then return jsonb_build_object('action', 'duplicate'); end if; -- Meta re-delivers when we answer slowly
+  end if;
+  select * into b from public.bot_settings where id = 1;
+  if not b.enabled then return jsonb_build_object('action', 'disabled'); end if;
+
+  if cmd = 'help' then
+    insert into public.wa_log (phone, kind) values (ph, 'help');
+    return jsonb_build_object('action', 'help', 'help_text', b.help_text);
+  end if;
+
+  select count(distinct emp_id) into n_emp from public.tickets where phone = ph and status in ('ISSUED', 'USED');
+  if n_emp = 0 then
+    insert into public.wa_log (phone, kind) values (ph, 'unregistered');
+    return jsonb_build_object('action', 'unregistered', 'help_text', b.help_text);
+  elsif n_emp > 1 then
+    insert into public.wa_log (phone, kind) values (ph, 'ambiguous');
+    return jsonb_build_object('action', 'ambiguous', 'help_text', b.help_text);
+  end if;
+  select * into t from public.tickets where phone = ph and status in ('ISSUED', 'USED') order by (status = 'USED') desc, issued_at desc limit 1;
+
+  if cmd = 'info' then
+    insert into public.wa_log (phone, kind) values (ph, 'info');
+    return jsonb_build_object('action', 'info', 'name', t.name, 'event_name', b.event_name, 'event_date', b.event_date, 'info_text', b.info_text);
+  end if;
+
+  if t.qr is null then
+    insert into public.wa_log (phone, kind) values (ph, 'no_pass');
+    return jsonb_build_object('action', 'no_pass', 'name', t.name, 'help_text', b.help_text);
+  end if;
+  if (select count(*) from public.wa_log where phone = ph and kind = 'pass' and ts > now() - interval '1 hour') >= 5 then
+    insert into public.wa_log (phone, kind) values (ph, 'rate_limited');
+    return jsonb_build_object('action', 'rate_limited');
+  end if;
+  insert into public.wa_log (phone, kind) values (ph, 'pass');
+  return jsonb_build_object('action', 'pass', 'name', t.name, 'emp_id', t.emp_id, 'dept', t.dept, 'location', t.location, 'qr', t.qr,
+                            'event_name', b.event_name, 'event_date', b.event_date);
+end $$;
+
+-- Called after the pass image was (or was not) delivered.
+create or replace function public.bot_mark(p_phone text, p_sent boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare ph text := regexp_replace(coalesce(p_phone, ''), '\D', '', 'g');
+begin
+  insert into public.wa_log (phone, kind) values (ph, case when p_sent then 'pass_sent' else 'pass_failed' end);
+  if p_sent then
+    update public.tickets set whatsapp_sent_on = now() where phone = ph and status in ('ISSUED', 'USED');
+  end if;
+end $$;
+revoke all on function public.bot_handle(text, text, text), public.bot_mark(text, boolean) from public, anon, authenticated;
+grant execute on function public.bot_handle(text, text, text), public.bot_mark(text, boolean) to service_role;
+
 
 -- p_scope 'scans': forget all entries (tickets go back to ISSUED, scan log and device list emptied) - for trial runs.
 -- p_scope 'all'  : delete every ticket as well. Admin accounts are never touched.
@@ -296,6 +474,7 @@ begin
   elsif p_scope = 'all' then
     delete from public.tickets where true;
     get diagnostics n_t = row_count;
+    delete from public.wa_log where true;
   else
     raise exception 'bad_scope';
   end if;
@@ -303,8 +482,12 @@ begin
   delete from public.devices where true;
   return jsonb_build_object('scope', p_scope, 'tickets', n_t);
 end $$;
-revoke all on function public.admin_issue_tickets(jsonb), public.admin_clear(text) from public, anon;
-grant execute on function public.admin_issue_tickets(jsonb), public.admin_clear(text) to authenticated;
+revoke all on function public.admin_clear(text) from public, anon;
+grant execute on function public.admin_clear(text) to authenticated;
+revoke all on function public.admin_issue_tickets(jsonb), public.admin_store_qr(jsonb), public.admin_contact_stats(), public.admin_request_invites(),
+  public.admin_cancel_invites(), public.admin_get_bot(), public.admin_set_bot(boolean, text, text, text, text) from public, anon;
+grant execute on function public.admin_issue_tickets(jsonb), public.admin_store_qr(jsonb), public.admin_contact_stats(), public.admin_request_invites(),
+  public.admin_cancel_invites(), public.admin_get_bot(), public.admin_set_bot(boolean, text, text, text, text) to authenticated;
 
 -- Access management from the admin page (managers only). The caller cannot remove or demote themselves, so the
 -- last manager can never be locked out. Addresses must be on an operator domain (same list as is_operator()).
@@ -345,10 +528,11 @@ language plpgsql stable security definer set search_path = public as $$
 begin
   if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
   return coalesce((
-    select jsonb_agg(jsonb_build_array(emp_id, name, dept, location, status, (extract(epoch from used_at) * 1000)::bigint, gate_id, outside, reentries)
+    select jsonb_agg(jsonb_build_array(emp_id, name, dept, location, status, (extract(epoch from used_at) * 1000)::bigint, gate_id, outside, reentries,
+                                       email is not null, phone is not null, invite_sent_on_email is not null, whatsapp_sent_on is not null)
                      order by emp_id collate "C")
     from (
-      select distinct on (emp_id collate "C") emp_id, name, dept, location, status, used_at, gate_id, outside, reentries
+      select distinct on (emp_id collate "C") emp_id, name, dept, location, status, used_at, gate_id, outside, reentries, email, phone, invite_sent_on_email, whatsapp_sent_on
         from public.tickets
        where emp_id collate "C" > coalesce(p_after, '')
        order by emp_id collate "C", (status = 'USED') desc, (status = 'REVOKED'), issued_at desc

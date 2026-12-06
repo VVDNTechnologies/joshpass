@@ -2,12 +2,13 @@
 -- rolls everything back, so it is safe on the real project. Any failure raises an exception.
 begin;
 do $$
-declare r jsonb; page jsonb; info jsonb; after text := ''; rows_n int := 0; txt text := ''; base_total int; base_entered int; base_bins int; base_dups int;
+declare r jsonb; page jsonb; info jsonb; after text := ''; rows_n int := 0; txt text := ''; base_total int; base_entered int; base_bins int; base_dups int; base_out int;
         op  text := '{"email":"desk1@vvdntech.com","app_metadata":{"provider":"google"}}';
         adm text := '{"email":"ops@vvdntech.in","app_metadata":{"provider":"google"}}';
 begin
   -- the project may already hold real data, so every count below is checked as a change from here
   select count(*) filter (where status in ('ISSUED', 'USED')), count(*) filter (where status = 'USED') into base_total, base_entered from public.tickets;
+  select count(*) filter (where status = 'USED' and outside) into base_out from public.tickets;
   select count(*) into base_bins from public.tickets where used_at >= now() - interval '60 minutes';
   select count(*) into base_dups from public.scan_log where result = 'DUPLICATE' and ts >= now() - interval '60 minutes';
   insert into public.tickets (ticket_id, emp_id, name, dept, location) values
@@ -46,7 +47,7 @@ begin
   assert (select offline_dup and first_gate = 'G1' from public.scan_log where scan_id = 's8'), 'offline dup logged with first gate';
 
   -- failures are logged once; successes are not
-  assert (select count(*) from public.scan_log where result = 'DUPLICATE') = base_dups + 2, 'dup log rows';
+  assert (select count(*) from public.scan_log where result = 'DUPLICATE' and ts >= now() - interval '60 minutes') = base_dups + 2, 'dup log rows';
   assert not exists (select 1 from public.scan_log where scan_id in ('s1', 's6')), 'no log row for OK';
 
   perform public.log_event('s9', 'BAD_SIG', 'G1', 'D1', 'junk');
@@ -100,7 +101,7 @@ begin
   r := public.checkin('T6', '6', 'o4', 'G2', 'D2', null, 'out');
   assert r->>'result' = 'NOT_INSIDE' and r->>'reason' = 'ALREADY_OUT', 'second exit refused: ' || r::text;
   perform set_config('request.jwt.claims', adm, true);
-  assert (public.dashboard_snapshot()->>'inside')::int = (public.dashboard_snapshot()->>'entered')::int - 1, 'inside excludes guests who are out';
+  assert (public.dashboard_snapshot()->>'inside')::int = (public.dashboard_snapshot()->>'entered')::int - base_out - 1, 'inside excludes guests who are out';
   assert (select (x->>7)::boolean from jsonb_array_elements(public.participants('', 5000)) x where x->>0 = '6'), 'participants shows outside';
   perform set_config('request.jwt.claims', op, true);
   r := public.checkin('T6', '6', 'o5', 'G1', 'D1');
@@ -108,6 +109,54 @@ begin
   r := public.checkin('T6', '6', 'o6', 'G1', 'D1');
   assert r->>'result' = 'DUPLICATE', 'inside again, a repeat is a duplicate: ' || r::text;
   assert (select reentries from public.tickets where ticket_id = 'T6') = 1, 'reentries counted';
+
+  -- contacts, stored QR, email queue
+  perform set_config('request.jwt.claims', adm, true);
+  r := public.admin_issue_tickets('[{"emp_id":"7","name":"G. Nair","ticket_id":"T7","email":" G.Nair@Example.com ","phone":"+91 98765-43210"},
+                                    {"emp_id":"8","name":"H. Pal","ticket_id":"T8","email":"not-an-email","phone":"123"}]'::jsonb);
+  assert (select email = 'g.nair@example.com' and phone = '919876543210' from public.tickets where ticket_id = 'T7'), 'contact normalised';
+  assert (select email is null and phone is null from public.tickets where ticket_id = 'T8'), 'bad contact dropped';
+  assert public.admin_store_qr('[{"ticket_id":"T7","qr":"EV|T7|7|sig"},{"ticket_id":"T8","qr":"EV|T8|999|sig"}]'::jsonb) = 1, 'qr stored only when it matches the ticket';
+  perform public.admin_issue_tickets('[{"emp_id":"8","name":"H. Pal","ticket_id":"X","email":"h@example.com","phone":"919000000001"}]'::jsonb);
+  assert (select email = 'h@example.com' and phone = '919000000001' and ticket_id = 'T8' from public.tickets where emp_id = '8' and status = 'ISSUED'), 're-upload fills contacts, keeps the ticket';
+  perform public.admin_store_qr('[{"ticket_id":"T8","qr":"EV|T8|8|sig"}]'::jsonb);
+  r := public.admin_contact_stats();
+  assert (r->>'eligible')::int >= 2 and (r->>'with_phone')::int >= 2, 'contact stats: ' || r::text;
+  assert public.admin_request_invites() >= 2, 'invites queued';
+  assert (select count(*) from public.tickets where ticket_id in ('T7', 'T8') and invite_requested_at is not null) = 2, 'both queued';
+  assert public.admin_cancel_invites() >= 2, 'cancel counts';
+  assert (select count(*) from public.tickets where invite_requested_at is not null) = 0, 'queue cancelled';
+  perform set_config('request.jwt.claims', op, true);
+  begin perform public.admin_request_invites(); raise exception 'FAIL operator queued invites'; exception when insufficient_privilege then null; end;
+  begin perform public.admin_store_qr('[]'::jsonb); raise exception 'FAIL operator stored qr'; exception when insufficient_privilege then null; end;
+
+  -- WhatsApp bot
+  r := public.bot_handle('919876543210', 'm0', 'hi');
+  assert r->>'action' = 'disabled', 'bot is off by default: ' || r::text;
+  perform set_config('request.jwt.claims', adm, true);
+  perform public.admin_set_bot(true, 'Party', '10 Dec', 'Venue X, 6pm', 'Call 123');
+  assert (public.admin_get_bot()->>'enabled')::boolean, 'bot enabled';
+  assert public.bot_handle('919876543210', 'm1', 'Hi there')->>'action' = 'pass', 'registered number gets the pass';
+  assert (public.bot_handle('919876543210', 'm1', 'Hi there'))->>'action' = 'duplicate', 'redelivered message ignored';
+  r := public.bot_handle('+91 98765 43210', 'm2', ' pass ');
+  assert r->>'action' = 'pass' and r->>'qr' = 'EV|T7|7|sig' and r->>'name' = 'G. Nair' and r->>'event_name' = 'Party', 'pass payload: ' || r::text;
+  assert public.bot_handle('919876543210', 'm3', 'INFO')->>'action' = 'info', 'info';
+  assert public.bot_handle('919876543210', 'm4', 'help')->>'help_text' = 'Call 123', 'help';
+  assert public.bot_handle('911111111111', 'm5', 'hi')->>'action' = 'unregistered', 'unknown number';
+  assert public.bot_handle('911111111111', 'm6', 'HELP')->>'action' = 'help', 'help works for anyone';
+  assert public.bot_handle('919876543210', 'm7', 'x')->>'action' = 'pass' and public.bot_handle('919876543210', 'm8', 'x')->>'action' = 'pass', 'more passes';
+  assert public.bot_handle('919876543210', 'm8b', 'x')->>'action' = 'pass', 'fifth pass in the hour is still allowed';
+  assert public.bot_handle('919876543210', 'm9', 'x')->>'action' = 'rate_limited', 'limit of 5 per hour';
+  perform public.bot_mark('919876543210', true);
+  assert (select whatsapp_sent_on is not null from public.tickets where ticket_id = 'T7'), 'whatsapp delivery recorded';
+  assert public.admin_request_invites() >= 1, 'queue again';
+  assert (select invite_requested_at is null from public.tickets where ticket_id = 'T7'), 'already fetched on WhatsApp: not emailed';
+  insert into public.tickets (ticket_id, emp_id, name, phone) values ('T9', '9', 'I. Roy', '919000000001');
+  assert public.bot_handle('919000000001', 'm10', 'hi')->>'action' = 'ambiguous', 'one number, two employees';
+  assert (public.admin_get_bot()->>'passes_sent')::int >= 1 and (public.admin_get_bot()->>'unregistered')::int >= 1, 'bot counters';
+  execute 'set local role authenticated';
+  begin perform public.bot_handle('919876543210', null, 'hi'); raise exception 'FAIL signed-in user called the bot'; exception when insufficient_privilege then null; end;
+  execute 'reset role';
   raise notice 'ALL SQL TESTS PASSED';
 end $$;
 rollback;

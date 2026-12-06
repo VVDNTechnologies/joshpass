@@ -34,8 +34,22 @@ export async function encodeTicket(privateKey, event, ticketId, empId) {
   return `${p}|${bytesToB64u(await crypto.subtle.sign('Ed25519', privateKey, new TextEncoder().encode(p)))}`;
 }
 
-/** CSV text -> { rows: [{emp_id,name,dept,location}], errors: [] }. Handles quotes, CRLF and a BOM. */
-export function parseCsv(text) {
+/** Copy of shared/phone.js (test/admin.test.js keeps the two identical): digits only, with country code, no "+". '' if invalid. */
+export function normalizePhone(raw, defaultCc = '91') {
+  const s = String(raw == null ? '' : raw).trim();
+  let d = s.replace(/\D/g, '');
+  if (!d) return '';
+  if (!s.startsWith('+')) {
+    if (d.startsWith('00')) d = d.slice(2);
+    else if (d.length === 11 && d.startsWith('0')) d = defaultCc + d.slice(1);
+    else if (d.length === 10) d = defaultCc + d;
+  }
+  return /^[0-9]{8,15}$/.test(d) ? d : '';
+}
+const EMAIL_RE = /^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$/;
+
+/** CSV text -> { rows: [{emp_id,name,dept,location,email,phone}], errors, warnings }. Handles quotes, CRLF and a BOM. email/phone optional. */
+export function parseCsv(text, defaultCc = '91') {
   const recs = []; let rec = [], cell = '', q = false;
   const t = String(text).replace(/^﻿/, '');
   for (let i = 0; i < t.length; i++) {
@@ -48,11 +62,11 @@ export function parseCsv(text) {
   }
   if (cell || rec.length) { rec.push(cell); recs.push(rec); }
   const lines = recs.filter((r) => r.some((x) => x.trim()));
-  const errors = [];
-  if (!lines.length) return { rows: [], errors: ['The CSV is empty.'] };
+  const errors = [], warnings = [];
+  if (!lines.length) return { rows: [], errors: ['The CSV is empty.'], warnings };
   const head = lines[0].map((h) => h.trim().toLowerCase());
   for (const need of ['emp_id', 'name']) if (!head.includes(need)) errors.push(`Missing column "${need}". Expected: emp_id,name,dept,location`);
-  if (errors.length) return { rows: [], errors };
+  if (errors.length) return { rows: [], errors, warnings };
   const rows = [], seen = new Set();
   lines.slice(1).forEach((l, i) => {
     const o = Object.fromEntries(head.map((h, k) => [h, (l[k] || '').trim()]));
@@ -61,7 +75,11 @@ export function parseCsv(text) {
     if (!EMP_RE.test(o.emp_id)) return errors.push(`${row}: emp_id "${o.emp_id}" must be 1-16 letters, digits, "-" or "_"`);
     if (seen.has(o.emp_id)) return errors.push(`${row}: duplicate emp_id ${o.emp_id}`);
     seen.add(o.emp_id);
-    rows.push({ emp_id: o.emp_id, name: o.name, dept: o.dept || '', location: o.location || '' });
+    let email = (o.email || '').trim().toLowerCase();
+    if (email && !EMAIL_RE.test(email)) { warnings.push(`${row}: "${o.email}" is not a valid email - ignored`); email = ''; }
+    const phone = normalizePhone(o.phone, defaultCc);
+    if ((o.phone || '').trim() && !phone) warnings.push(`${row}: "${o.phone}" is not a valid phone number - ignored`);
+    rows.push({ emp_id: o.emp_id, name: o.name, dept: o.dept || '', location: o.location || '', email, phone });
   });
-  return { rows, errors };
+  return { rows, errors, warnings };
 }

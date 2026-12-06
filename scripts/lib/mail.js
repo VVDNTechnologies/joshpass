@@ -31,7 +31,7 @@ const fill = (tpl, vars, escape) => String(tpl).replace(/\{(name|emp_id|event|da
 
 /** Sends one ticket. `to` overrides the recipient (test mode). */
 async function sendTicket(cfg, t, { subject, message, to }) {
-  const qr = encode(cfg.privateKey, cfg.event, t.ticket_id, t.emp_id);
+  const qr = t.qr || encode(cfg.privateKey, cfg.event, t.ticket_id, t.emp_id); // stored QR text needs no private key
   const png = await QRCode.toBuffer(qr, { errorCorrectionLevel: 'M', margin: 2, width: 480 });
   const vars = { name: t.name, emp_id: t.emp_id, event: cfg.eventName, date: cfg.eventDate };
   const paras = fill(message, vars, true).split(/\n{2,}/).map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('');

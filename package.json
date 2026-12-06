@@ -9,6 +9,7 @@
     "reissue": "node scripts/reissue.js",
     "set-admin": "node scripts/set-admin.js",
     "export": "node scripts/export-csv.js",
+    "send-invites": "node scripts/send-invites.js",
     "web": "node qr-app/server.js",
     "db:init": "psql \"$SUPABASE_DB_URL\" -v ON_ERROR_STOP=1 -f supabase/schema.sql",
     "test:sql": "psql \"$SUPABASE_DB_URL\" -v ON_ERROR_STOP=1 -f supabase/test.sql"

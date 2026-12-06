@@ -21,7 +21,7 @@ async function enter(session) {
   if (!session || started) return;
   const { data, error } = await sb.rpc('is_manager');
   if (error || !data) { $('msg').textContent = `${session.user.email} does not have access to this page. Ask for: npm run set-admin -- ${session.user.email} --role manager`; return; }
-  started = true; me = session.user.email.toLowerCase(); $('gate').style.display = 'none'; $('main').style.display = 'block'; loadUsers(); loadGuests();
+  started = true; me = session.user.email.toLowerCase(); $('gate').style.display = 'none'; $('main').style.display = 'block'; loadUsers(); loadGuests(); loadStats(); loadBot();
 }
 sb.auth.onAuthStateChange((_ev, session) => { setTimeout(() => enter(session), 0); });
 sb.auth.getSession().then(({ data }) => enter(data.session));
@@ -48,7 +48,7 @@ const chunk = (a, n) => Array.from({ length: Math.ceil(a.length / n) }, (_, i) =
 
 $('gen').onclick = async () => {
   say('genmsg', '', ''); $('results').hidden = true;
-  const { rows, errors } = parseCsv($('csv').value);
+  const { rows, errors, warnings } = parseCsv($('csv').value, ($('cc').value || '91').replace(/\D/g, '') || '91');
   if (errors.length) return say('genmsg', 'err', errors.slice(0, 10).join('\n') + (errors.length > 10 ? `\n…and ${errors.length - 10} more` : ''));
   if (!rows.length) return say('genmsg', 'err', 'No employees found in the CSV.');
   $('gen').disabled = true;
@@ -73,15 +73,25 @@ $('gen').onclick = async () => {
     const usable = out.filter((t) => t.status !== 'used');
     for (const t of usable) t.qr = await encodeTicket(key, EVENT_CODE, t.ticket_id, t.emp_id);
     tickets = usable;
+    if (!dry) { // keep the signed QR text on the server: the WhatsApp bot and the email script deliver it (the private key stays here)
+      let n = 0;
+      for (const part of chunk(usable, 500)) {
+        $('note').textContent = `Saving QR codes ${n + part.length} / ${usable.length}…`;
+        const { error } = await sb.rpc('admin_store_qr', { p_rows: part.map((t) => ({ ticket_id: t.ticket_id, qr: t.qr })) });
+        if (error) throw new Error(`QR codes could not be saved: ${error.message}\n(tickets are uploaded; run again to retry)`);
+        n += part.length;
+      }
+    }
     const n = (s) => out.filter((t) => t.status === s).length;
     const parts = dry ? [`${out.length} preview tickets (not uploaded)`] : [`${n('created')} created`, n('existing') && `${n('existing')} already had a ticket (same QR re-generated)`, n('used') && `${n('used')} already entered (skipped)`];
     $('summary').textContent = parts.filter(Boolean).join(' · ');
     $('rows').innerHTML = usable.slice(0, 200).map((t) => `<tr><td>${esc(t.emp_id)}</td><td>${esc(t.name)}</td><td>${t.ticket_id}</td><td>${t.status}</td></tr>`).join('') +
       (usable.length > 200 ? `<tr><td colspan="4" class="hint">…${usable.length - 200} more (see the cards / CSV)</td></tr>` : '');
     $('results').hidden = false;
-    say('genmsg', dry ? 'warn' : 'ok', dry ? 'Preview only: nothing was uploaded.' : `Uploaded. ${usable.length} QR codes ready: print the cards or download the CSV.`);
+    const w = warnings.length ? `\n\nWarnings:\n${warnings.slice(0, 8).join('\n')}${warnings.length > 8 ? `\n…and ${warnings.length - 8} more` : ''}` : '';
+    say('genmsg', dry || warnings.length ? 'warn' : 'ok', (dry ? 'Preview only: nothing was uploaded.' : `Uploaded. ${usable.length} QR codes ready: print the cards or download the CSV.`) + w);
     $('note').textContent = '';
-    if (!dry) loadGuests();
+    if (!dry) { loadGuests(); loadStats(); }
   } catch (e) { say('genmsg', 'err', e.message || String(e)); $('note').textContent = ''; }
   $('gen').disabled = false;
 };
@@ -100,7 +110,7 @@ $('print').onclick = () => {
 };
 $('dl').onclick = () => {
   const cell = (v) => /[",\n]/.test(v) ? `"${String(v).replace(/"/g, '""')}"` : v;
-  const csv = ['emp_id,name,dept,location,ticket_id,qr', ...tickets.map((t) => [t.emp_id, t.name, t.dept, t.location, t.ticket_id, t.qr].map(cell).join(','))].join('\n') + '\n';
+  const csv = ['emp_id,name,dept,location,email,phone,ticket_id,qr', ...tickets.map((t) => [t.emp_id, t.name, t.dept, t.location, t.email, t.phone, t.ticket_id, t.qr].map(cell).join(','))].join('\n') + '\n';
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv' })), download: 'tickets.csv' });
   a.click();
 };
@@ -112,7 +122,7 @@ async function clear(scope, word, what) {
   if (typed !== word) return;
   const { data, error } = await sb.rpc('admin_clear', { p_scope: scope });
   if (error) return say('clrmsg', 'err', error.message);
-  tickets = []; $('results').hidden = true; loadGuests();
+  tickets = []; $('results').hidden = true; loadGuests(); loadStats();
   say('clrmsg', 'ok', scope === 'all' ? `Everything cleared (${data.tickets} tickets deleted).` : `Entries reset (${data.tickets} tickets back to unused).`);
 }
 $('clrscans').onclick = () => clear('scans', 'RESET', 'Reset all entries? Every ticket becomes unused again and the scan log is emptied.');
@@ -161,7 +171,7 @@ async function loadGuests() {
       if (data.length < 5000) break;
       after = data[data.length - 1][0];
     }
-    G.rows = rows.map(([emp_id, name, dept, location, st, , , outside]) => ({ emp_id, name, dept, location, status: st === 'USED' ? (outside ? 'Out' : 'Inside') : st === 'REVOKED' ? 'Revoked' : 'Not entered' }));
+    G.rows = rows.map(([emp_id, name, dept, location, st, , , outside, , hasEmail, hasPhone, emailed, wa]) => ({ emp_id, name, dept, location, sent: [emailed ? 'emailed' : hasEmail ? 'email: not sent' : 'no email', wa ? 'WhatsApp: fetched' : hasPhone ? 'WhatsApp: ready' : 'no phone'].join(' · '), status: st === 'USED' ? (outside ? 'Out' : 'Inside') : st === 'REVOKED' ? 'Revoked' : 'Not entered' }));
     const { data: info } = await sb.rpc('roster_info');
     const entered = G.rows.filter((r) => r.status === 'Inside' || r.status === 'Out').length, out = G.rows.filter((r) => r.status === 'Out').length;
     $('gsum').textContent = `${G.rows.length} guests · ${entered} entered (${out} temporarily out) · roster checksum #${info ? info.hash.slice(0, 6) : '?'} (phones must show the same; if not, tap Sync roster on the scanner) · synced ${new Date().toLocaleTimeString()}`;
@@ -176,7 +186,7 @@ function renderGuests() {
   G.page = Math.min(G.page, pages - 1);
   $('gcount').textContent = `(${rows.length}${q ? ` of ${G.rows.length}` : ''})`;
   $('glist').innerHTML = rows.slice(G.page * G.size, (G.page + 1) * G.size).map((r) =>
-    `<tr><td>${esc(r.emp_id)}</td><td>${esc(r.name)}</td><td>${esc(r.dept)}</td><td>${esc(r.location)}</td><td>${r.status}</td></tr>`).join('') || '<tr><td colspan="5" class="hint">No guests</td></tr>';
+    `<tr><td>${esc(r.emp_id)}</td><td>${esc(r.name)}</td><td>${esc(r.dept)}</td><td>${esc(r.location)}</td><td>${r.status}</td><td class="hint">${r.sent}</td></tr>`).join('') || '<tr><td colspan="6" class="hint">No guests</td></tr>';
   $('gpage').textContent = `Page ${G.page + 1} / ${pages}`;
   $('gprev').disabled = G.page === 0; $('gnext').disabled = G.page >= pages - 1;
 }
@@ -184,3 +194,39 @@ $('gsync').onclick = loadGuests;
 $('gsearch').oninput = () => { G.page = 0; renderGuests(); };
 $('gprev').onclick = () => { G.page--; renderGuests(); };
 $('gnext').onclick = () => { G.page++; renderGuests(); };
+
+// ---- pass delivery: who has been reached, queue email invites ----
+async function loadStats() {
+  const { data, error } = await sb.rpc('admin_contact_stats');
+  if (error) return ($('cstats').textContent = error.message);
+  $('cstats').innerHTML = `${data.total} guests · <b>${data.with_email}</b> with email (${data.emailed} emailed, ${data.queued} queued) · <b>${data.with_phone}</b> with phone (${data.whatsapp} fetched on WhatsApp) · ` +
+    `${data.no_email} without email · ${data.no_contact ? `<span style="color:var(--warn)">${data.no_contact} with no email or phone</span>` : 'everyone has an email or phone'}` +
+    `<br>Not yet reached and eligible for an email: <b>${data.eligible}</b>${data.missing_qr ? ` · <span style="color:var(--warn)">${data.missing_qr} without a stored QR (upload their row again with the private key)</span>` : ''}`;
+}
+$('cref').onclick = loadStats;
+$('invq').onclick = async () => {
+  say('invmsg', '', '');
+  const { data, error } = await sb.rpc('admin_request_invites');
+  if (error) return say('invmsg', 'err', error.message);
+  say('invmsg', data ? 'ok' : 'warn', data ? `${data} email(s) queued. Run "npm run send-invites" on the mailing PC to send them.` : 'Nobody to queue: everyone with an email has been reached, or has no stored QR yet.'); loadStats();
+};
+$('invc').onclick = async () => {
+  const { data, error } = await sb.rpc('admin_cancel_invites');
+  if (error) return say('invmsg', 'err', error.message);
+  say('invmsg', 'ok', `${data} queued email(s) cancelled.`); loadStats();
+};
+
+// ---- WhatsApp bot settings ----
+async function loadBot() {
+  const { data, error } = await sb.rpc('admin_get_bot');
+  if (error) return say('botmsg', 'err', error.message);
+  $('botOn').checked = data.enabled; $('botName').value = data.event_name; $('botDate').value = data.event_date;
+  $('botInfo').value = data.info_text; $('botHelp').value = data.help_text;
+  $('botStats').textContent = `Passes sent: ${data.passes_sent} · failed: ${data.pass_failed} · unknown numbers: ${data.unregistered}`;
+}
+$('botSave').onclick = async () => {
+  say('botmsg', '', '');
+  const { error } = await sb.rpc('admin_set_bot', { p_enabled: $('botOn').checked, p_event_name: $('botName').value, p_event_date: $('botDate').value, p_info: $('botInfo').value, p_help: $('botHelp').value });
+  if (error) return say('botmsg', 'err', error.message);
+  say('botmsg', 'ok', $('botOn').checked ? 'Saved. The bot is ON.' : 'Saved. The bot is OFF: it replies that passes are not available.'); loadBot();
+};

@@ -5,7 +5,7 @@
 // Refuses if the old ticket is already USED (the person is already inside) unless --force.
 const fs = require('fs');
 const { config, getDb, closeDb, args } = require('./lib/common');
-const { newTicketId } = require('../shared/ticket');
+const { newTicketId, encode } = require('../shared/ticket');
 const { renderCards } = require('./lib/render');
 
 (async () => {
@@ -26,8 +26,9 @@ const { renderCards } = require('./lib/render');
     const src = live[0] || rows[0];
     const newId = newTicketId();
     fresh = { ticket_id: newId, emp_id: src.emp_id, name: src.name, dept: src.dept, location: src.location };
-    await client.query('insert into tickets (ticket_id, emp_id, name, dept, location) values ($1, $2, $3, $4, $5)',
-      [fresh.ticket_id, fresh.emp_id, fresh.name, fresh.dept, fresh.location]);
+    // the new ticket keeps the guest's contact details; invite / WhatsApp status starts again (the old pass is void)
+    await client.query('insert into tickets (ticket_id, emp_id, name, dept, location, email, phone, qr) values ($1, $2, $3, $4, $5, $6, $7, $8)',
+      [fresh.ticket_id, fresh.emp_id, fresh.name, fresh.dept, fresh.location, src.email, src.phone, encode(cfg.privateKey, cfg.event, fresh.ticket_id, fresh.emp_id)]);
     await client.query("update tickets set status = 'REVOKED', replaced_by = $2 where ticket_id = any($1)", [live.map((d) => d.ticket_id), newId]);
     await client.query('commit');
     revoked = live.length;

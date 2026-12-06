@@ -32,10 +32,11 @@ table{width:100%;border-collapse:collapse}td,th{padding:4px 6px;text-align:left;
 
   <div class="card">
     <h2>2 · Employees</h2>
-    <div class="hint">Columns: <code>emp_id,name,dept,location</code> (dept and location optional).</div>
+    <div class="hint">Columns: <code>emp_id,name,dept,location,email,phone</code> (only emp_id and name are required). Phone numbers without a country code get the default one below; they are stored as digits like <code>919876543210</code>. Guests without an email can still get their pass on WhatsApp.</div>
+    <div class="row"><div style="width:200px"><label for="cc" style="margin-top:0">Default country code</label><input id="cc" value="91" inputmode="numeric"></div></div>
     <div class="row"><input type="file" id="file" accept=".csv,text/csv" class="grow"><button class="sec" id="sample">Insert sample</button></div>
     <label for="csv">…or paste CSV</label>
-    <textarea id="csv" spellcheck="false" placeholder="emp_id,name,dept,location&#10;104500,Rohit Iyer,QA,BLR"></textarea>
+    <textarea id="csv" spellcheck="false" placeholder="emp_id,name,dept,location,email,phone&#10;104500,Rohit Iyer,QA,BLR,rohit@company.com,98765 43210"></textarea>
     <div class="row"><label style="margin:0"><input type="checkbox" id="dry"> Preview only: make QR codes but do <b>not</b> upload (these tickets will be rejected at the gate)</label></div>
     <div class="row"><button id="gen">Generate QR &amp; upload</button><span class="hint" id="note"></span></div>
     <div id="genmsg"></div>
@@ -52,8 +53,28 @@ table{width:100%;border-collapse:collapse}td,th{padding:4px 6px;text-align:left;
     <h2>Guest list <small id="gcount"></small></h2>
     <div class="row"><input id="gsearch" type="search" placeholder="Search name, emp ID, dept, location" class="grow"><button id="gsync" class="sec">Sync from server</button></div>
     <div class="hint" id="gsum" style="margin-top:6px"></div>
-    <div class="wrap"><table><thead><tr><th>Emp ID</th><th>Name</th><th>Dept</th><th>Location</th><th>Status</th></tr></thead><tbody id="glist"></tbody></table></div>
+    <div class="wrap"><table><thead><tr><th>Emp ID</th><th>Name</th><th>Dept</th><th>Location</th><th>Status</th><th>Pass sent</th></tr></thead><tbody id="glist"></tbody></table></div>
     <div class="row"><button class="sec" id="gprev">Prev</button><span class="hint" id="gpage"></span><button class="sec" id="gnext">Next</button></div>
+  </div>
+
+  <div class="card">
+    <h2>Pass delivery</h2>
+    <div class="hint">Guests with an email can be emailed their pass; everyone with a phone number can fetch it from the WhatsApp bot. Guests already emailed, or who already fetched it on WhatsApp, are skipped.</div>
+    <div class="hint" id="cstats" style="margin-top:8px"></div>
+    <div class="row"><button id="invq">Queue invites for guests not yet reached</button><button class="sec" id="invc">Cancel queue</button><button class="sec" id="cref">Refresh</button></div>
+    <div id="invmsg"></div>
+    <div class="hint" style="margin-top:6px">This only queues the emails. To send them, run <code>npm run send-invites</code> on the PC that has the email (SMTP) settings in <code>.env</code> (<code>npm run send-invites -- --dry-run</code> shows what would go out).</div>
+  </div>
+
+  <div class="card">
+    <h2>WhatsApp bot</h2>
+    <div class="hint">Guests message the event WhatsApp number; if their number matches the list they receive their QR pass. Replies: any text = pass, <b>INFO</b> = event details, <b>HELP</b> = help text. Numbers not on the list are told to contact the help desk.</div>
+    <div class="row"><label style="margin:0"><input type="checkbox" id="botOn"> Bot enabled</label></div>
+    <div class="row"><div class="grow"><label for="botName">Event name</label><input id="botName"></div><div class="grow"><label for="botDate">Date</label><input id="botDate"></div></div>
+    <label for="botInfo">INFO reply (venue, timings, parking, dress code…)</label><textarea id="botInfo" style="min-height:70px;font-family:inherit;font-size:14px"></textarea>
+    <label for="botHelp">HELP reply (who to contact)</label><textarea id="botHelp" style="min-height:50px;font-family:inherit;font-size:14px"></textarea>
+    <div class="row"><button id="botSave">Save bot settings</button><span class="hint" id="botStats"></span></div>
+    <div id="botmsg"></div>
   </div>
 
   <div class="card">

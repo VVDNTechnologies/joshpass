@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const QRCode = require('qrcode');
 const { config, getDb, args, csvCell } = require('../scripts/lib/common');
-const { parseRows, issueTickets } = require('../scripts/lib/generate');
+const { parseRows, issueTickets, storeQr } = require('../scripts/lib/generate');
 const { renderCards } = require('../scripts/lib/render');
 const { smtpStatus, sendTicket } = require('../scripts/lib/mail');
 const { encode } = require('../shared/ticket');
@@ -44,6 +44,7 @@ async function generate(req, res) {
   if (!csv || !String(csv).trim()) return json(res, 400, { error: 'CSV is empty' });
   const { rows, warnings } = parseRows(String(csv));
   const { created, existing, used } = await issueTickets(rows, { dryRun: !!dryRun, getDb });
+  if (!dryRun) await storeQr(getDb, cfg, [...created, ...existing]);
   const tickets = new Map();
   for (const t of created) tickets.set(t.emp_id, { ...t, status: 'new' });
   for (const t of existing) tickets.set(t.emp_id, { ...t, status: 'existing' });

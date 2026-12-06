@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 // Usage: node scripts/generate-tickets.js --csv employees.csv [--dry-run] [--out out]
-// CSV columns: emp_id,name,dept,location[,email]   (email is optional; used by the web app to mail tickets)
+// CSV columns: emp_id,name,dept,location[,email][,phone]   (email/phone optional; stored for invites and the WhatsApp bot)
 // Creates one ISSUED ticket per employee (skips employees who already have a live ticket),
 // then writes out/tickets.html (printable cards) and out/tickets.csv (emp_id,ticket_id,qr).
 const fs = require('fs');
 const path = require('path');
 const { config, getDb, closeDb, args, csvCell } = require('./lib/common');
-const { parseRows, issueTickets } = require('./lib/generate');
+const { parseRows, issueTickets, storeQr } = require('./lib/generate');
 const { encode } = require('../shared/ticket');
 const { renderCards } = require('./lib/render');
 
@@ -20,6 +20,7 @@ const { renderCards } = require('./lib/render');
   warnings.forEach((w) => console.warn('warning: ' + w));
   const { created: tickets, existing, used } = await issueTickets(rows, { dryRun: !!a['dry-run'], getDb });
 
+  if (!a['dry-run']) await storeQr(getDb, cfg, [...tickets, ...existing]);
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'tickets.html'), await renderCards(cfg, tickets));
   fs.writeFileSync(path.join(outDir, 'tickets.csv'), ['emp_id,name,email,ticket_id,qr',
