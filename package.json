@@ -1,0 +1,22 @@
+{
+  "name": "joshpass",
+  "private": true,
+  "description": "QR entry system for the office party",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "keys": "node scripts/gen-keys.js",
+    "tickets": "node scripts/generate-tickets.js",
+    "reissue": "node scripts/reissue.js",
+    "set-admin": "node scripts/set-admin.js",
+    "export": "node scripts/export-csv.js",
+    "web": "node qr-app/server.js",
+    "db:init": "psql \"$SUPABASE_DB_URL\" -v ON_ERROR_STOP=1 -f supabase/schema.sql",
+    "test:sql": "psql \"$SUPABASE_DB_URL\" -v ON_ERROR_STOP=1 -f supabase/test.sql"
+  },
+  "dependencies": {
+    "csv-parse": "^5.5.6",
+    "nodemailer": "^10.6.3",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4"
+  }
+}

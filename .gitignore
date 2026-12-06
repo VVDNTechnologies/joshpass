@@ -1,0 +1,9 @@
+node_modules/
+keys/
+*.pem
+.env
+out/
+employees*.csv
+!employees.sample.csv
+.firebase/
+*.log

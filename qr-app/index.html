@@ -1,0 +1,137 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ticket QR Generator</title>
+<style>
+:root{--b:#d0d5dd;--mut:#667085;--ac:#2563eb}
+*{box-sizing:border-box}body{font:14px/1.45 system-ui,sans-serif;margin:0;color:#101828;background:#f6f7f9}
+main{max-width:1000px;margin:0 auto;padding:20px}h1{font-size:20px;margin:0 0 2px}.sub{color:var(--mut);margin:0 0 16px}
+section{background:#fff;border:1px solid var(--b);border-radius:10px;padding:16px;margin-bottom:14px}
+h2{font-size:15px;margin:0 0 10px}label{display:block;font-weight:600;margin:10px 0 4px}
+input[type=text],input[type=email],textarea{width:100%;padding:8px;border:1px solid var(--b);border-radius:6px;font:inherit}
+textarea{min-height:90px;resize:vertical}.csv{font-family:ui-monospace,monospace;font-size:12px;min-height:110px}
+button,.btn{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:8px 14px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}
+button.sec,.btn.sec{background:#fff;color:#101828;border:1px solid var(--b)}button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}.row.sp{justify-content:space-between}
+.msg{white-space:pre-wrap}.hint{color:var(--mut);font-size:12px}.msg{padding:8px 10px;border-radius:6px;margin-top:10px}
+.err{background:#fef3f2;color:#b42318}.warn{background:#fffaeb;color:#93370d}.ok{background:#ecfdf3;color:#067647}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eaecf0;vertical-align:middle}
+th{font-size:12px;color:var(--mut)}td.qr svg{width:44px;height:44px;display:block}.wrap{max-height:460px;overflow:auto;border:1px solid var(--b);border-radius:6px}
+.pill{font-size:11px;padding:2px 7px;border-radius:99px;background:#eaecf0}.pill.new{background:#dbeafe}.pill.sent{background:#d1fadf}.pill.fail{background:#fee4e2}
+.chk{display:flex;gap:6px;align-items:center;font-weight:400;margin:0}
+</style>
+<main>
+<h1 id="title">Ticket QR Generator</h1>
+<p class="sub" id="sub">Runs locally on the printing machine. The signing key never leaves it.</p>
+
+<section>
+  <h2>1 · Employee CSV</h2>
+  <div class="hint">Columns: <code>emp_id,name,dept,location,email</code> — <code>dept</code>, <code>location</code> and <code>email</code> are optional.</div>
+  <div class="row"><input type="file" id="file" accept=".csv,text/csv"><button class="sec" id="sample">Insert sample</button></div>
+  <label for="csv">…or paste CSV</label>
+  <textarea id="csv" class="csv" spellcheck="false" placeholder="emp_id,name,dept,location,email&#10;104500,Rohit Iyer,QA,BLR,rohit@example.com"></textarea>
+  <div class="row"><label class="chk"><input type="checkbox" id="dry"> Dry run (don't register in the database; emailing is disabled)</label></div>
+  <div class="row"><button id="gen">Generate tickets</button><span class="hint" id="genNote"></span></div>
+  <div id="genMsg"></div>
+</section>
+
+<section id="results" hidden>
+  <h2>2 · Tickets</h2>
+  <div id="summary" class="hint"></div>
+  <div class="row"><a class="btn sec" href="/cards.html" target="_blank">Print cards</a><a class="btn sec" href="/tickets.csv">Download CSV</a></div>
+  <div class="wrap" style="margin-top:12px"><table><thead><tr><th><input type="checkbox" id="all" title="Select all with email"></th><th>QR</th><th>Emp ID</th><th>Name</th><th>Email</th><th>Ticket</th><th>Mail</th></tr></thead><tbody id="rows"></tbody></table></div>
+</section>
+
+<section id="mail" hidden>
+  <h2>3 · Send by email</h2>
+  <div id="smtpMsg"></div>
+  <label for="subj">Subject</label><input type="text" id="subj" value="Your entry ticket for {event}">
+  <label for="msg">Message <span class="hint">(placeholders: {name} {emp_id} {event} {date}; the QR code is added below it)</span></label>
+  <textarea id="msg">Hi {name},
+
+You're invited to {event} on {date}. Please show the QR code below at the entry desk - on your phone or printed.
+
+See you there!</textarea>
+  <label for="test">Test address <span class="hint">(optional - when filled, every selected ticket is sent to this one address and not marked as sent)</span></label>
+  <input type="email" id="test" placeholder="you@yourcompany.com">
+  <div class="row"><button id="send">Send selected</button><span class="hint" id="selCount"></span></div>
+  <div id="sendMsg"></div>
+</section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const H = { 'Content-Type': 'application/json', 'X-Requested-With': 'joshpass' };
+let cfg, tickets = [];
+const show = (id, cls, text) => { const e = $(id); e.replaceChildren(); if (text) { const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text; e.append(d); } };
+const api = async (url, body) => { const r = await fetch(url, { method: 'POST', headers: H, body: JSON.stringify(body) }); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText); return j; };
+
+(async () => {
+  cfg = await (await fetch('/api/config')).json();
+  document.title = `${cfg.event} · Ticket QR Generator`;
+  $('title').textContent = `${cfg.event} · Ticket QR Generator`;
+  $('dry').checked = !cfg.hasDb;
+  $('genNote').textContent = cfg.hasDb ? '' : 'SUPABASE_DB_URL is not set in .env - dry run pre-selected.';
+})();
+
+$('file').onchange = async (e) => { const f = e.target.files[0]; if (f) $('csv').value = await f.text(); };
+$('sample').onclick = () => { $('csv').value = 'emp_id,name,dept,location,email\n104500,Rohit Iyer,QA,BLR,rohit@example.com\n104501,Rahul Rao,R&D,HYD,\n'; };
+
+$('gen').onclick = async () => {
+  $('gen').disabled = true; show('genMsg', '', '');
+  try {
+    const r = await api('/api/generate', { csv: $('csv').value, dryRun: $('dry').checked });
+    tickets = r.tickets;
+    const c = r.counts;
+    $('summary').textContent = `${c.new} new, ${c.existing} already issued (reused), ${c.used} skipped (already entered); ${c.withEmail} with email.${r.dryRun ? ' DRY RUN - not registered.' : ''}`;
+    render();
+    $('results').hidden = false; $('mail').hidden = false;
+    $('send').disabled = r.dryRun;
+    const smtp = cfg.smtp;
+    show('smtpMsg', smtp.configured ? 'ok' : 'warn', r.dryRun ? 'Dry run: emailing disabled.' : smtp.configured ? `Sending from ${smtp.from} via ${smtp.host}` : 'SMTP not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, MAIL_FROM in .env and restart.');
+    if (!smtp.configured) $('send').disabled = true;
+    show('genMsg', r.warnings.length ? 'warn' : 'ok', r.warnings.length ? r.warnings.join('\n') : 'Done. Output also saved to out/.');
+  } catch (e) { show('genMsg', 'err', e.message); }
+  $('gen').disabled = false;
+};
+
+function mailPill(t) {
+  const s = document.createElement('span'); s.className = 'pill';
+  if (!t.email) { s.textContent = '—'; s.className = ''; }
+  else if (t.mail && t.mail.ok) { s.textContent = 'sent'; s.classList.add('sent'); }
+  else if (t.mail) { s.textContent = 'failed'; s.title = t.mail.error; s.classList.add('fail'); }
+  else s.textContent = 'not sent';
+  return s;
+}
+function render() {
+  const tb = $('rows'); tb.replaceChildren();
+  for (const t of tickets) {
+    const tr = document.createElement('tr');
+    const cell = (n) => tr.appendChild(document.createElement('td'));
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.dataset.emp = t.emp_id; cb.disabled = !t.email;
+    cb.checked = !!t.email && !(t.mail && t.mail.ok); cb.onchange = count;
+    cell().append(cb);
+    const q = cell(); q.className = 'qr'; q.innerHTML = t.svg; // SVG produced by our own server from the QR library
+    cell().textContent = t.emp_id; cell().textContent = t.name; cell().textContent = t.email || '';
+    const st = document.createElement('span'); st.className = 'pill ' + t.status; st.textContent = t.status === 'new' ? 'new' : 'existing'; cell().append(st);
+    cell().append(mailPill(t));
+    tb.append(tr);
+  }
+  count();
+}
+const picked = () => [...document.querySelectorAll('#rows input:checked')].map((c) => c.dataset.emp);
+function count() { const n = picked().length; $('selCount').textContent = `${n} selected`; $('all').checked = n > 0 && n === tickets.filter((t) => t.email).length; }
+$('all').onchange = (e) => { document.querySelectorAll('#rows input:not(:disabled)').forEach((c) => c.checked = e.target.checked); count(); };
+
+$('send').onclick = async () => {
+  const ids = picked(), test = $('test').value.trim();
+  if (!ids.length) return show('sendMsg', 'warn', 'Select at least one ticket.');
+  if (!confirm(test ? `Send ${ids.length} test email(s) to ${test}?` : `Send ${ids.length} email(s) to the employees now?`)) return;
+  $('send').disabled = true; show('sendMsg', '', ''); $('send').textContent = 'Sending…';
+  try {
+    const r = await api('/api/email', { emp_ids: ids, subject: $('subj').value, message: $('msg').value, testTo: test });
+    const ok = r.results.filter((x) => x.ok).length, bad = r.results.filter((x) => !x.ok);
+    if (!r.testMode) for (const x of r.results) { const t = tickets.find((y) => y.emp_id === x.emp_id); t.mail = x.ok ? { ok: true } : { ok: false, error: x.error }; }
+    render();
+    show('sendMsg', bad.length ? 'warn' : 'ok', `${ok} sent${r.testMode ? ' (test mode)' : ''}, ${bad.length} failed.` + bad.map((x) => `\n${x.emp_id}: ${x.error}`).join(''));
+  } catch (e) { show('sendMsg', 'err', e.message); }
+  $('send').disabled = false; $('send').textContent = 'Send selected';
+};
+</script>

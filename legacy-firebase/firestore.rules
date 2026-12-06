@@ -1,0 +1,54 @@
+rules_version = '2';
+// No servers: desk phones talk to Firestore directly, so these rules ARE the access control.
+// Allowed operator domains: vvdntech.com, vvdntech.in (edit isOperator() to change).
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isAdmin() { return signedIn() && request.auth.token.admin == true; }
+    function isOperator() {
+      return signedIn() && request.auth.token.email_verified == true
+        && request.auth.token.email.matches('.*@(vvdntech\\.com|vvdntech\\.in)');
+    }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // Tickets: operators may read ONE ticket by id (cannot list/scrape), and may only flip ISSUED -> USED.
+    match /tickets/{id} {
+      allow get: if isOperator() || isAdmin();
+      allow list: if isAdmin();
+      allow update: if isOperator()
+        && resource.data.status == 'ISSUED'
+        && request.resource.data.status == 'USED'
+        && changed().hasOnly(['status', 'used_at', 'gate_id', 'device_id', 'scan_id', 'operator'])
+        && request.resource.data.operator == request.auth.token.email
+        && request.resource.data.gate_id is string && request.resource.data.gate_id.size() <= 16
+        && request.resource.data.device_id is string && request.resource.data.device_id.size() <= 32
+        && request.resource.data.scan_id is string && request.resource.data.scan_id.size() <= 64
+        && request.resource.data.used_at is timestamp
+        && request.resource.data.used_at <= request.time
+        && request.resource.data.used_at >= request.time - duration.value(1, 'd');
+    }
+
+    // Failures / offline events only (successful scans are recorded on the ticket itself). Append-only.
+    match /scan_log/{id} {
+      allow read: if isAdmin();
+      allow create: if isOperator()
+        && request.resource.data.keys().hasOnly(['ts', 'ticket_id', 'emp_id', 'gate_id', 'device_id', 'operator', 'result', 'reason', 'offline', 'offline_dup', 'first_gate', 'raw'])
+        && request.resource.data.ts == request.time
+        && request.resource.data.operator == request.auth.token.email
+        && request.resource.data.result in ['DUPLICATE', 'BAD_SIG', 'REVOKED', 'NOT_FOUND', 'OFFLINE_OK']
+        && (!('raw' in request.resource.data) || request.resource.data.raw.size() <= 100);
+    }
+
+    match /devices/{id} {
+      allow read: if isAdmin();
+      allow create, update: if isOperator()
+        && id == request.resource.data.device_id
+        && request.resource.data.keys().hasOnly(['device_id', 'gate_id', 'operator', 'last_heartbeat', 'last_scan_at', 'queued_offline', 'app_version', 'p95_ms', 'n'])
+        && request.resource.data.operator == request.auth.token.email
+        && request.resource.data.last_heartbeat == request.time;
+    }
+
+    match /stats/{id} { allow read: if isAdmin(); }
+    match /{document=**} { allow read: if isAdmin(); }
+  }
+}

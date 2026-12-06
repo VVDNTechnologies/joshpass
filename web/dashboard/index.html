@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Entry Dashboard</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--fg:#e8eaed;--mut:#9aa0a6;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;padding:16px}
+h1{margin:0 0 12px;font-size:18px}h2{margin:0 0 8px;font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:12px}
+.card{background:var(--card);border-radius:10px;padding:14px;overflow:auto;max-height:420px}
+.big{font-size:44px;font-weight:700}.bar{height:10px;background:#2a2f3a;border-radius:5px;margin-top:8px}.bar>i{display:block;height:100%;background:var(--ok);border-radius:5px}
+table{width:100%;border-collapse:collapse}td,th{padding:4px 6px;text-align:left;border-bottom:1px solid #262b36}th{color:var(--mut);font-weight:500}
+.tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.tools input,.tools select{font:inherit;background:#0f1115;color:var(--fg);border:1px solid #2a2f3a;border-radius:6px;padding:6px 8px}.tools input{flex:1;min-width:180px}
+th.s{cursor:pointer;user-select:none}th.s:hover{color:var(--fg)}.pager{display:flex;gap:8px;align-items:center;margin-top:8px;color:var(--mut)}.pager button{padding:4px 10px;background:#2a2f3a}.pager button:disabled{opacity:.4}
+.bad{color:var(--bad)}.warn{color:var(--warn)}.ok{color:var(--ok)}
+#alerts{margin-bottom:12px;display:flex;flex-direction:column;gap:6px}.alert{background:#3b1d1d;border-left:4px solid var(--bad);padding:8px 12px;border-radius:6px}
+#gate{margin:40px auto;max-width:360px;text-align:center}button{font:inherit;padding:10px 16px;border-radius:8px;border:0;background:#2563eb;color:#fff}
+svg text{fill:var(--mut);font-size:10px}.legend span{margin-right:10px}
+</style></head><body>
+<div id="gate"><h1>Entry Dashboard</h1><button id="signin">Sign in with Google</button><p id="msg"></p></div>
+<main id="main" style="display:none">
+  <h1>Entry Dashboard <small id="upd" style="color:var(--mut);font-weight:400"></small></h1>
+  <div id="alerts"></div>
+  <div class="grid">
+    <div class="card"><h2>Headcount</h2><div class="big"><span id="entered">0</span> / <span id="total">-</span></div><div id="pct"></div><div class="bar"><i id="barfill" style="width:0"></i></div></div>
+    <div class="card"><h2>Response time (p95, last 50 scans per phone)</h2><table id="lat"></table></div>
+    <div class="card" style="grid-column:1/-1"><h2>Gate throughput (scans per 5 min)</h2><div id="chart"></div><div class="legend" id="legend"></div></div>
+    <div class="card"><h2>Failed scans</h2><table id="fails"></table></div>
+    <div class="card"><h2>Device health</h2><table id="devs"></table></div>
+    <div class="card"><h2>Offline duplicates</h2><table id="offdup"></table></div>
+    <div class="card" style="grid-column:1/-1;max-height:none"><h2>Participants <small id="pcount"></small></h2>
+      <div class="tools"><input id="psearch" type="search" placeholder="Search name, emp ID, dept, location, gate">
+        <select id="pstatus"><option value="">All</option><option value="entered">Entered</option><option value="pending">Not entered</option><option value="revoked">Revoked</option></select>
+        <select id="pdept"><option value="">All departments</option></select></div>
+      <table id="plist"></table>
+      <div class="pager"><button id="pprev">Prev</button><span id="ppage"></span><button id="pnext">Next</button></div></div>
+  </div>
+</main>
+<script type="module" src="dashboard.js"></script></body></html>

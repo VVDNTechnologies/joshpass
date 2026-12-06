@@ -1,0 +1,3 @@
+{ "name": "Entry Scanner", "short_name": "Scanner", "start_url": "./", "scope": "./",
+  "display": "fullscreen", "orientation": "portrait", "background_color": "#111", "theme_color": "#111",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }] }

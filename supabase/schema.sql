@@ -1,0 +1,260 @@
+-- joshpass schema for Supabase. Run once in: Dashboard > SQL Editor (safe to re-run).
+-- Access model: the tables are locked down completely. Desk phones and the dashboard can ONLY call the
+-- SECURITY DEFINER functions below, which check the caller's Google sign-in. Scripts use a direct DB connection.
+
+create table if not exists public.tickets (
+  ticket_id   text primary key,
+  emp_id      text not null,
+  name        text not null,
+  dept        text not null default '',
+  location    text not null default '',
+  status      text not null default 'ISSUED' check (status in ('ISSUED', 'USED', 'REVOKED')),
+  issued_at   timestamptz not null default now(),
+  used_at     timestamptz,
+  gate_id     text,
+  device_id   text,
+  operator    text,
+  scan_id     text,
+  replaced_by text
+);
+create index if not exists tickets_emp_idx  on public.tickets (emp_id);
+create index if not exists tickets_used_idx on public.tickets (used_at) where used_at is not null;
+
+-- Failures and offline events only (a successful scan is recorded on the ticket itself). Append-only.
+create table if not exists public.scan_log (
+  scan_id     text primary key,
+  ts          timestamptz not null default now(),
+  ticket_id   text,
+  emp_id      text,
+  gate_id     text,
+  device_id   text,
+  operator    text,
+  result      text not null check (result in ('DUPLICATE', 'BAD_SIG', 'REVOKED', 'NOT_FOUND', 'OFFLINE_OK')),
+  reason      text,
+  offline     boolean not null default false,
+  offline_dup boolean not null default false,
+  first_gate  text,
+  raw         text check (raw is null or length(raw) <= 100)
+);
+create index if not exists scan_log_ts_idx on public.scan_log (ts);
+
+create table if not exists public.devices (
+  device_id      text primary key,
+  gate_id        text,
+  operator       text,
+  last_heartbeat timestamptz,
+  last_scan_at   timestamptz,
+  queued_offline integer,
+  app_version    text,
+  p95_ms         integer,
+  n              integer
+);
+
+create table if not exists public.admins (email text primary key);
+
+alter table public.tickets  enable row level security;
+alter table public.scan_log enable row level security;
+alter table public.devices  enable row level security;
+alter table public.admins   enable row level security;
+-- No policies on purpose: anon/authenticated get nothing. Belt and braces:
+revoke all on public.tickets, public.scan_log, public.devices, public.admins from anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- Who may call what. Edit the domain list here to change who can operate a scanner.
+-- app_metadata is set by Supabase Auth and cannot be edited by the user (user_metadata can), so we
+-- require the account to have been created through Google, which has verified the address.
+create or replace function public.is_operator() returns boolean
+language sql stable set search_path = public as $$
+  select coalesce(auth.jwt() ->> 'email', '') ~* '@(vvdntech\.com|vvdntech\.in)$'
+     and coalesce(auth.jwt() -> 'app_metadata' ->> 'provider', '') = 'google'
+$$;
+
+create or replace function public.is_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select public.is_operator()
+     and exists (select 1 from public.admins a where lower(a.email) = lower(auth.jwt() ->> 'email'))
+$$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Check-in: one atomic step. FOR UPDATE makes two desks racing for the same ticket queue up: exactly one
+-- sees ISSUED and wins, the other gets DUPLICATE. Idempotent on p_scan_id (a phone that timed out and
+-- then re-sends the same scan gets OK/OFFLINE_OK again instead of DUPLICATE).
+-- p_used_at = null for a live scan; the scan time when flushing an offline queue.
+create or replace function public.checkin(
+  p_ticket_id text, p_emp_id text, p_scan_id text, p_gate text, p_device text, p_used_at timestamptz default null
+) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  t      public.tickets;
+  op     text := auth.jwt() ->> 'email';
+  off    boolean := p_used_at is not null;
+  okres  text := case when p_used_at is not null then 'OFFLINE_OK' else 'OK' end;
+  res    text;
+  why    text;
+  has_t  boolean;
+  out    jsonb;
+begin
+  if not public.is_operator() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if p_ticket_id is null or p_emp_id is null or length(p_ticket_id) > 16 or length(p_emp_id) > 16
+     or coalesce(length(p_gate), 99) > 16 or coalesce(length(p_device), 99) > 32 or coalesce(length(p_scan_id), 99) > 64 then
+    raise exception 'bad_request' using errcode = '22023';
+  end if;
+
+  select * into t from public.tickets where ticket_id = p_ticket_id for update;
+  has_t := found;
+
+  if not has_t then
+    res := 'NOT_FOUND';
+  elsif t.emp_id <> p_emp_id then
+    res := 'BAD_SIG'; why := 'EMP_MISMATCH';
+  elsif t.status = 'REVOKED' then
+    res := 'REVOKED';
+  elsif t.status = 'USED' then
+    if t.scan_id = p_scan_id then
+      return jsonb_build_object('result', okres, 'name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id, 'replay', true);
+    end if;
+    res := 'DUPLICATE';
+  else
+    update public.tickets
+       set status = 'USED',
+           used_at = case when p_used_at is null then now()
+                          else least(now(), greatest(p_used_at, now() - interval '1 day')) end,
+           gate_id = p_gate, device_id = p_device, scan_id = p_scan_id, operator = op
+     where ticket_id = p_ticket_id;
+    return jsonb_build_object('result', okres, 'name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id);
+  end if;
+
+  insert into public.scan_log (scan_id, ticket_id, emp_id, gate_id, device_id, operator, result, reason, offline, offline_dup, first_gate)
+  values (p_scan_id, p_ticket_id, p_emp_id, p_gate, p_device, op, res, why, off, off and res = 'DUPLICATE', t.gate_id)
+  on conflict (scan_id) do nothing;
+
+  out := jsonb_build_object('result', res, 'reason', why);
+  if has_t then
+    out := out || jsonb_build_object('name', t.name, 'dept', t.dept, 'location', t.location, 'emp_id', t.emp_id);
+    if res = 'DUPLICATE' then
+      out := out || jsonb_build_object('used_at', (extract(epoch from t.used_at) * 1000)::bigint, 'gate_id', t.gate_id);
+    end if;
+  end if;
+  return out;
+end $$;
+
+-- Phone rejected a code locally (bad signature). Nothing else may be logged through here.
+create or replace function public.log_event(
+  p_scan_id text, p_result text, p_gate text, p_device text, p_raw text default null
+) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_operator() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if p_result <> 'BAD_SIG' or coalesce(length(p_scan_id), 99) > 64 or coalesce(length(p_gate), 99) > 16 or coalesce(length(p_device), 99) > 32 then
+    raise exception 'bad_request' using errcode = '22023';
+  end if;
+  insert into public.scan_log (scan_id, gate_id, device_id, operator, result, raw)
+  values (p_scan_id, p_gate, p_device, auth.jwt() ->> 'email', p_result, left(p_raw, 100))
+  on conflict (scan_id) do nothing;
+end $$;
+
+create or replace function public.heartbeat(
+  p_device text, p_gate text, p_queued integer, p_version text, p_p95 integer, p_n integer, p_last_scan timestamptz default null
+) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_operator() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  if p_device is null or length(p_device) > 32 or coalesce(length(p_gate), 99) > 16 or coalesce(length(p_version), 0) > 16 then
+    raise exception 'bad_request' using errcode = '22023';
+  end if;
+  insert into public.devices as d (device_id, gate_id, operator, last_heartbeat, last_scan_at, queued_offline, app_version, p95_ms, n)
+  values (p_device, p_gate, auth.jwt() ->> 'email', now(), p_last_scan, p_queued, p_version, p_p95, p_n)
+  on conflict (device_id) do update set
+    gate_id = excluded.gate_id, operator = excluded.operator, last_heartbeat = now(),
+    last_scan_at = coalesce(excluded.last_scan_at, d.last_scan_at), queued_offline = excluded.queued_offline,
+    app_version = excluded.app_version, p95_ms = excluded.p95_ms, n = excluded.n;
+end $$;
+
+-- Dashboard: everything the live page needs in one call (admins only). Successful scans are pre-binned
+-- per gate into 5-minute buckets so the payload stays small at peak.
+create or replace function public.dashboard_snapshot(p_minutes integer default 60) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare since timestamptz := now() - make_interval(mins => least(greatest(p_minutes, 5), 240));
+begin
+  if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  return jsonb_build_object(
+    'total',   (select count(*) from public.tickets where status in ('ISSUED', 'USED')),
+    'entered', (select count(*) from public.tickets where status = 'USED'),
+    'ok', coalesce((select jsonb_agg(jsonb_build_object('gate_id', gate_id, 't', b, 'n', n)) from (
+        select gate_id, (extract(epoch from date_bin('5 minutes', used_at, timestamptz 'epoch')) * 1000)::bigint as b, count(*) as n
+          from public.tickets where used_at >= since group by 1, 2) x), '[]'),
+    'logs', coalesce((select jsonb_agg(to_jsonb(l) || jsonb_build_object('t', (extract(epoch from l.ts) * 1000)::bigint) order by l.ts) from (
+        select * from public.scan_log where ts >= since order by ts desc limit 1000) l), '[]'),
+    'devices', coalesce((select jsonb_agg(to_jsonb(d) || jsonb_build_object(
+        'hb', coalesce((extract(epoch from d.last_heartbeat) * 1000)::bigint, 0),
+        'ls', coalesce((extract(epoch from d.last_scan_at) * 1000)::bigint, 0))) from public.devices d), '[]'),
+    'now', (extract(epoch from now()) * 1000)::bigint
+  );
+end $$;
+
+-- Lock function execution down to signed-in users (the functions check the domain themselves).
+revoke all on function public.is_operator(), public.is_admin(),
+  public.checkin(text, text, text, text, text, timestamptz),
+  public.log_event(text, text, text, text, text),
+  public.heartbeat(text, text, integer, text, integer, integer, timestamptz),
+  public.dashboard_snapshot(integer) from public, anon;
+grant execute on function public.is_operator(), public.is_admin(),
+  public.checkin(text, text, text, text, text, timestamptz),
+  public.log_event(text, text, text, text, text),
+  public.heartbeat(text, text, integer, text, integer, integer, timestamptz),
+  public.dashboard_snapshot(integer) to authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- Roster pre-load: desk phones download emp_id -> name / dept / location ONCE, on office Wi-Fi before the event,
+-- so an offline scan can still show who the ticket belongs to. One row per employee (their live ticket wins).
+-- Sorted with collation "C" so the server and the phone agree on the order that the checksum is computed in.
+create or replace function public.roster(p_after text default '', p_limit integer default 2000) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_operator() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_array(emp_id, name, dept, location) order by emp_id collate "C")
+    from (
+      select distinct on (emp_id collate "C") emp_id, name, dept, location
+        from public.tickets
+       where emp_id collate "C" > coalesce(p_after, '')
+       order by emp_id collate "C", (status = 'REVOKED'), issued_at desc
+       limit least(greatest(p_limit, 1), 5000)
+    ) r), '[]'::jsonb);
+end $$;
+
+-- Participant list for the dashboard: one row per employee with entry status (USED beats ISSUED beats REVOKED).
+create or replace function public.participants(p_after text default '', p_limit integer default 5000) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  return coalesce((
+    select jsonb_agg(jsonb_build_array(emp_id, name, dept, location, status, (extract(epoch from used_at) * 1000)::bigint, gate_id)
+                     order by emp_id collate "C")
+    from (
+      select distinct on (emp_id collate "C") emp_id, name, dept, location, status, used_at, gate_id
+        from public.tickets
+       where emp_id collate "C" > coalesce(p_after, '')
+       order by emp_id collate "C", (status = 'USED') desc, (status = 'REVOKED'), issued_at desc
+       limit least(greatest(p_limit, 1), 5000)
+    ) r), '[]'::jsonb);
+end $$;
+revoke all on function public.participants(text, integer) from public, anon;
+grant execute on function public.participants(text, integer) to authenticated;
+
+-- Row count and SHA-256 of the whole roster; the phone recomputes it after downloading and refuses a mismatch.
+-- The same short hash is shown on every phone, so the control desk can see at a glance that all hold the same roster.
+create or replace function public.roster_info() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare n integer; txt text;
+begin
+  if not public.is_operator() then raise exception 'not_allowed' using errcode = '42501'; end if;
+  select count(*), coalesce(string_agg(concat_ws(E'\t', emp_id, name, dept, location), E'\n' order by emp_id collate "C"), '')
+    into n, txt
+    from (select distinct on (emp_id collate "C") emp_id, name, dept, location
+            from public.tickets order by emp_id collate "C", (status = 'REVOKED'), issued_at desc) r;
+  return jsonb_build_object('count', n, 'hash', encode(sha256(convert_to(txt, 'UTF8')), 'hex'));
+end $$;
+
+revoke all on function public.roster(text, integer), public.roster_info() from public, anon;
+grant execute on function public.roster(text, integer), public.roster_info() to authenticated;
