@@ -250,8 +250,15 @@ async function begin(g, d) {
   updateQueueLbl();
   try { await navigator.wakeLock.request('screen'); } catch { /* optional */ }
   try { beepCtx = new AudioContext(); await beepCtx.resume(); } catch { /* audio optional */ }
-  const scanner = new Html5Qrcode('reader', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE] });
-  await scanner.start({ facingMode: 'environment' }, { fps: 15, qrbox: (w, h) => { const s = Math.floor(Math.min(w, h) * 0.7); return { width: s, height: s }; } }, onScan, () => {});
+  // Dense QR (~110 chars): use the phone's native detector when present, ask for a HD frame, scan the whole frame (no small box).
+  const scanner = new Html5Qrcode('reader', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE], experimentalFeatures: { useBarCodeDetectorIfSupported: true }, verbose: false });
+  try {
+    await scanner.start({ facingMode: 'environment' }, { fps: 10, videoConstraints: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } }, onScan, () => {});
+  } catch (e) {
+    $('login').style.display = 'block'; $('app').style.display = 'none';
+    alert(`Camera could not start: ${e && e.message || e}\nAllow camera access for this site (it needs HTTPS) and try again.`);
+    return;
+  }
   heartbeat(); setInterval(heartbeat, HEARTBEAT_MS); setInterval(sync, 10000);
   addEventListener('online', sync);
 }
