@@ -18,6 +18,7 @@ svg text{fill:var(--mut);font-size:10px}.legend span{margin-right:10px}
 <div id="gate"><h1>Entry Dashboard</h1><button id="signin">Sign in with Google</button><p id="msg"></p></div>
 <main id="main" style="display:none">
   <h1>Entry Dashboard <small id="upd" style="color:var(--mut);font-weight:400"></small></h1>
+  <div class="tools" style="align-items:center"><label style="color:var(--mut)"><input type="checkbox" id="auto" checked> Auto-refresh</label><button id="refreshnow" style="padding:6px 12px;background:#2a2f3a">Refresh now</button></div>
   <div id="alerts"></div>
   <div class="grid">
     <div class="card"><h2>Headcount</h2><div class="big"><span id="entered">0</span> / <span id="total">-</span></div><div id="pct"></div><div class="bar"><i id="barfill" style="width:0"></i></div></div>

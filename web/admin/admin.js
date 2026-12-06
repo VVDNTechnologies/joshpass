@@ -21,7 +21,7 @@ async function enter(session) {
   if (!session || started) return;
   const { data, error } = await sb.rpc('is_manager');
   if (error || !data) { $('msg').textContent = `${session.user.email} does not have access to this page. Ask for: npm run set-admin -- ${session.user.email} --role manager`; return; }
-  started = true; me = session.user.email.toLowerCase(); $('gate').style.display = 'none'; $('main').style.display = 'block'; loadUsers();
+  started = true; me = session.user.email.toLowerCase(); $('gate').style.display = 'none'; $('main').style.display = 'block'; loadUsers(); loadGuests();
 }
 sb.auth.onAuthStateChange((_ev, session) => { setTimeout(() => enter(session), 0); });
 sb.auth.getSession().then(({ data }) => enter(data.session));
@@ -81,6 +81,7 @@ $('gen').onclick = async () => {
     $('results').hidden = false;
     say('genmsg', dry ? 'warn' : 'ok', dry ? 'Preview only: nothing was uploaded.' : `Uploaded. ${usable.length} QR codes ready: print the cards or download the CSV.`);
     $('note').textContent = '';
+    if (!dry) loadGuests();
   } catch (e) { say('genmsg', 'err', e.message || String(e)); $('note').textContent = ''; }
   $('gen').disabled = false;
 };
@@ -111,7 +112,7 @@ async function clear(scope, word, what) {
   if (typed !== word) return;
   const { data, error } = await sb.rpc('admin_clear', { p_scope: scope });
   if (error) return say('clrmsg', 'err', error.message);
-  tickets = []; $('results').hidden = true;
+  tickets = []; $('results').hidden = true; loadGuests();
   say('clrmsg', 'ok', scope === 'all' ? `Everything cleared (${data.tickets} tickets deleted).` : `Entries reset (${data.tickets} tickets back to unused).`);
 }
 $('clrscans').onclick = () => clear('scans', 'RESET', 'Reset all entries? Every ticket becomes unused again and the scan log is emptied.');
@@ -144,3 +145,42 @@ $('users').onclick = async (ev) => {
     say('umsg', 'ok', `${b.dataset.e} removed.`); loadUsers();
   } else setUser(b.dataset.e, b.dataset.r);
 };
+
+// ---- guest list + roster check ----
+// Phones download the same list (Sync roster on the scanner). The short checksum below is what each phone shows as "#xxxxxx",
+// so a phone showing a different one needs to sync again.
+const G = { rows: [], page: 0, size: 50 };
+async function loadGuests() {
+  $('gsync').disabled = true; $('gsum').textContent = 'Loading…';
+  try {
+    const rows = []; let after = '';
+    for (;;) {
+      const { data, error } = await sb.rpc('participants', { p_after: after, p_limit: 5000 });
+      if (error) throw new Error(error.message);
+      rows.push(...data);
+      if (data.length < 5000) break;
+      after = data[data.length - 1][0];
+    }
+    G.rows = rows.map(([emp_id, name, dept, location, st]) => ({ emp_id, name, dept, location, status: st === 'USED' ? 'Entered' : st === 'REVOKED' ? 'Revoked' : 'Not entered' }));
+    const { data: info } = await sb.rpc('roster_info');
+    const entered = G.rows.filter((r) => r.status === 'Entered').length;
+    $('gsum').textContent = `${G.rows.length} guests · ${entered} entered · roster checksum #${info ? info.hash.slice(0, 6) : '?'} (phones must show the same; if not, tap Sync roster on the scanner) · synced ${new Date().toLocaleTimeString()}`;
+    renderGuests();
+  } catch (e) { $('gsum').textContent = `Could not load: ${e.message}`; }
+  $('gsync').disabled = false;
+}
+function renderGuests() {
+  const q = $('gsearch').value.trim().toLowerCase();
+  const rows = G.rows.filter((r) => !q || `${r.emp_id} ${r.name} ${r.dept} ${r.location}`.toLowerCase().includes(q));
+  const pages = Math.max(1, Math.ceil(rows.length / G.size));
+  G.page = Math.min(G.page, pages - 1);
+  $('gcount').textContent = `(${rows.length}${q ? ` of ${G.rows.length}` : ''})`;
+  $('glist').innerHTML = rows.slice(G.page * G.size, (G.page + 1) * G.size).map((r) =>
+    `<tr><td>${esc(r.emp_id)}</td><td>${esc(r.name)}</td><td>${esc(r.dept)}</td><td>${esc(r.location)}</td><td>${r.status}</td></tr>`).join('') || '<tr><td colspan="5" class="hint">No guests</td></tr>';
+  $('gpage').textContent = `Page ${G.page + 1} / ${pages}`;
+  $('gprev').disabled = G.page === 0; $('gnext').disabled = G.page >= pages - 1;
+}
+$('gsync').onclick = loadGuests;
+$('gsearch').oninput = () => { G.page = 0; renderGuests(); };
+$('gprev').onclick = () => { G.page--; renderGuests(); };
+$('gnext').onclick = () => { G.page++; renderGuests(); };

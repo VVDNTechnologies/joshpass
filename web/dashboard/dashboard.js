@@ -18,7 +18,7 @@ $('signin').onclick = async () => {
   if (error) $('msg').textContent = error.message;
 };
 
-const state = { total: 0, entered: 0, ok: [], logs: [], devices: [], skew: 0 };
+const state = { total: 0, entered: 0, ok: [], logs: [], devices: [], skew: 0, snapNow: 0, auto: localStorage.getItem('dashAuto') !== '0' };
 let started = false;
 async function enter(session) {
   if (!session || started) return;
@@ -36,28 +36,39 @@ async function refresh() {
   const { data, error } = await sb.rpc('dashboard_snapshot', { p_minutes: WINDOW_MIN });
   $('upd').style.color = error ? 'var(--bad)' : '';
   if (error || !data) return;
+  state.snapNow = data.now;
   state.skew = data.now - Date.now(); // use the database clock so heartbeat ages are right even if this laptop's clock is off
   state.total = data.total; state.entered = data.entered;
   state.ok = data.ok;          // [{ gate_id, t (5-min bin start, ms), n }]
   state.logs = data.logs;
   state.devices = data.devices;
 }
+let timers = [];
+function setAuto(on) {
+  state.auto = on; localStorage.setItem('dashAuto', on ? '1' : '0'); $('auto').checked = on;
+  timers.forEach(clearInterval); timers = [];
+  if (on) { refresh(); loadParticipants(); timers = [setInterval(refresh, 5000), setInterval(loadParticipants, 20000)]; }
+  render();
+}
 function start() {
-  refresh(); setInterval(refresh, 5000);
-  loadParticipants(); setInterval(loadParticipants, 20000);
   setInterval(render, 1000);
+  $('auto').checked = state.auto;
+  $('auto').onchange = (e) => setAuto(e.target.checked);
+  $('refreshnow').onclick = async () => { $('refreshnow').disabled = true; await Promise.all([refresh(), loadParticipants()]); $('refreshnow').disabled = false; render(); };
+  if (state.auto) setAuto(true); else { refresh(); loadParticipants(); } // load once even when paused
 }
 
 const hhmmss = (ms) => new Date(ms).toLocaleTimeString([], { hour12: false });
 
 function render() {
-  const now = Date.now() + state.skew;
+  // paused: freeze time at the last snapshot so heartbeat ages and the chart don't drift into false alarms
+  const now = state.auto || !state.snapNow ? Date.now() + state.skew : state.snapNow;
   const alerts = [];
   const { entered, total } = state;
   $('entered').textContent = entered; $('total').textContent = total || '-';
   const pct = total ? Math.round((entered / total) * 1000) / 10 : 0;
   $('pct').textContent = total ? `${pct}%` : ''; $('barfill').style.width = `${Math.min(100, pct)}%`;
-  $('upd').textContent = `updated ${hhmmss(now)}`;
+  $('upd').textContent = state.auto ? `updated ${hhmmss(now)}` : `auto-refresh off · data as of ${hhmmss(now)}`;
 
   const logs = state.logs;
   const okLogs = state.ok;
