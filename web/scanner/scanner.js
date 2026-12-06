@@ -94,7 +94,7 @@ $('start').onclick = async () => {
 };
 
 // ---- crypto (mirrors shared/ticket.js): Ed25519 verify with the public key ----
-const RE = /^([A-Z0-9]{2,8})\|([A-Z2-7]{10})\|([A-Za-z0-9_-]{1,16})\|([A-Za-z0-9_-]{86})$/;
+const RE = /^([A-Za-z0-9]{2,8})\|([A-Z2-7]{10})\|([A-Za-z0-9_-]{1,16})\|([A-Za-z0-9_-]{86})$/;
 function b64uToBytes(s) {
   const b = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
   return Uint8Array.from(b, (c) => c.charCodeAt(0));

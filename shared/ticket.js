@@ -7,7 +7,7 @@
 const crypto = require('crypto');
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-const RE = { event: /^[A-Z0-9]{2,8}$/, ticket: /^[A-Z2-7]{10}$/, emp: /^[A-Za-z0-9_-]{1,16}$/, sig: /^[A-Za-z0-9_-]{86}$/ };
+const RE = { event: /^[A-Za-z0-9]{2,8}$/, ticket: /^[A-Z2-7]{10}$/, emp: /^[A-Za-z0-9_-]{1,16}$/, sig: /^[A-Za-z0-9_-]{86}$/ };
 const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex'); // DER header for a raw 32-byte Ed25519 public key
 
 function newTicketId() {
